@@ -12,8 +12,7 @@ FFXIV 用 Dalamud プラグイン `XIV Mini Util` の開発リポジトリ。古
 
 1. 実コード、実テスト、Git 履歴、GitHub 上の実状態
 2. この `AGENTS.md`
-3. `CLAUDE.md`（Claude Code 向け補足。矛盾時は本書優先）
-4. `docs/`（設計・リリース・タスク資料。常時読む必要はない）
+3. `docs/`（設計・リリース・タスク資料。常時読む必要はない）
 
 ## 3. Repository identity guard
 
