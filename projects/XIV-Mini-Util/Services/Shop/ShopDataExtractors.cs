@@ -1,7 +1,7 @@
 // Path: projects/XIV-Mini-Util/Services/ShopDataExtractors.cs
 // Description: ショップデータ解析の共通抽出ロジック
 // Reason: ShopDataCacheと診断で共通処理を再利用するため
-// RELEVANT FILES: projects/XIV-Mini-Util/Services/ShopDataCache.cs, projects/XIV-Mini-Util/Services/ShopDataDiagnostics.cs
+// RELEVANT FILES: projects/XIV-Mini-Util/Services/ShopDataCache.cs
 using Lumina.Excel.Sheets;
 using System.Collections.Generic;
 

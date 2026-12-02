@@ -11,13 +11,11 @@ public sealed partial class Plugin
     {
         UnregisterCommands();
         _pluginInterface.UiBuilder.Draw -= _windowSystem.Draw;
-        _pluginInterface.UiBuilder.Draw -= CopyPendingTitleBackgroundAutomaticCheckReport;
         _pluginInterface.UiBuilder.OpenMainUi -= OpenMainWindow;
         _pluginInterface.UiBuilder.OpenConfigUi -= OpenSettingsWindow;
 
         _mainWindow.Dispose();
         _shopSearchResultWindow.Dispose();
-        // TitleScreenBackgroundService.Dispose() releases its own cold-start diagnostic subscription.
         _titleScreenBackgroundService.Dispose();
         _charaSelectService.Dispose();
         _dutyReadyNotificationService.Dispose();
@@ -29,7 +27,6 @@ public sealed partial class Plugin
         _universalisMarketService.Dispose();
         _submarineService.Dispose();
         _submarineDataStorage.Dispose();
-        _checklistService.Dispose();
         _discordService.Dispose();
         _shopSearchService.OnSearchCompleted -= OnShopSearchCompleted;
         _shopDataCache.Dispose();

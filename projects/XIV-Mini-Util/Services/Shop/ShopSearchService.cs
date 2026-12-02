@@ -47,14 +47,9 @@ public sealed class ShopSearchService
             return NotifyResult(new SearchResult(itemId, _shopDataCache.GetItemName(itemId), Array.Empty<ShopLocationInfo>(), false, "ショップデータを準備中です。"));
         }
 
-        // 検索診断ログを出力（デバッグ用）
-        _shopDataCache.LogSearchDiagnostics(itemId);
-
         var locations = _shopDataCache.GetShopLocations(itemId);
         if (locations.Count == 0)
         {
-            // 販売場所が見つからない場合は診断ログを出して原因特定を支援する
-            _shopDataCache.LogMissingItemDiagnostics(itemId);
             return NotifyResult(new SearchResult(itemId, _shopDataCache.GetItemName(itemId), Array.Empty<ShopLocationInfo>(), false, "このアイテムはNPCショップでは販売されていません。"));
         }
 

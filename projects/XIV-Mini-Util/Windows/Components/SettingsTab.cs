@@ -1,14 +1,13 @@
 // Path: projects/XIV-Mini-Util/Windows/Components/SettingsTab.cs
 // Description: 設定タブのUIと設定入出力を担当する
 // Reason: MainWindowから設定UIを分離するため
-using Dalamud.Bindings.ImGui;
 using System.Numerics;
 using ImGui = Dalamud.Bindings.ImGui.ImGui;
-using ImGuiInputTextFlags = Dalamud.Bindings.ImGui.ImGuiInputTextFlags;
 using ImGuiTableColumnFlags = Dalamud.Bindings.ImGui.ImGuiTableColumnFlags;
 using ImGuiTableFlags = Dalamud.Bindings.ImGui.ImGuiTableFlags;
 using ImGuiWindowFlags = Dalamud.Bindings.ImGui.ImGuiWindowFlags;
 using XivMiniUtil.Services.CharaSelect;
+using XivMiniUtil.Services.Common;
 using XivMiniUtil.Services.Notification;
 using XivMiniUtil.Services.Shop;
 using XivMiniUtil.Services.TitleBackground;
@@ -18,6 +17,8 @@ namespace XivMiniUtil.Windows.Components;
 public sealed partial class SettingsTab : ITabComponent
 {
     private readonly Configuration _configuration;
+    private readonly DevDiagnosticsService _devDiagnostics;
+    private readonly string _configDirectory;
     private readonly ShopDataCache _shopDataCache;
     private readonly DiscordService _discordService;
     private readonly DutyReadyNotificationService _dutyReadyNotificationService;
@@ -35,12 +36,15 @@ public sealed partial class SettingsTab : ITabComponent
     private bool _showImportConfirm;
     private Configuration? _pendingImportConfig;
     private string? _configIoMessage;
+    private string? _devDiagnosticsMessage;
     private Vector4 _configIoMessageColor = new(0.9f, 0.9f, 0.9f, 1f);
 
     // Submarine Settings State
 
     public SettingsTab(
         Configuration configuration,
+        DevDiagnosticsService devDiagnostics,
+        string configDirectory,
         ShopDataCache shopDataCache,
         DiscordService discordService,
         DutyReadyNotificationService dutyReadyNotificationService,
@@ -49,6 +53,8 @@ public sealed partial class SettingsTab : ITabComponent
         bool desynthFeatureEnabled)
     {
         _configuration = configuration;
+        _devDiagnostics = devDiagnostics;
+        _configDirectory = configDirectory;
         _shopDataCache = shopDataCache;
         _discordService = discordService;
         _dutyReadyNotificationService = dutyReadyNotificationService;
@@ -86,7 +92,6 @@ public sealed partial class SettingsTab : ITabComponent
         {
             _desynthFeatureEnabled ? "分解" : "分解（無効中）",
             "ショップ検索",
-            "チェックリスト",
             "シャキ通知",
             "ログイン背景",
             "キャラ選択",
@@ -121,22 +126,20 @@ public sealed partial class SettingsTab : ITabComponent
                 DrawShopSearchSettings();
                 break;
             case 2:
-                DrawChecklistSettings();
-                break;
-            case 3:
                 DrawDutyReadySettings();
                 break;
-            case 4:
+            case 3:
                 DrawTitleBackgroundSettings();
                 break;
-            case 5:
+            case 4:
                 DrawCharaSelectEmoteSettings();
                 break;
-            case 6:
+            case 5:
                 DrawSubmarineSettings();
                 break;
-            case 7:
+            case 6:
                 DrawConfigIoSection();
+                DrawDevDiagnosticsSection();
                 break;
             default:
                 DrawDesynthSettings();
@@ -184,6 +187,62 @@ public sealed partial class SettingsTab : ITabComponent
         if (!string.IsNullOrWhiteSpace(_configIoMessage))
         {
             ImGui.TextColored(_configIoMessageColor, _configIoMessage);
+        }
+    }
+
+    private void DrawDevDiagnosticsSection()
+    {
+        ImGui.Spacing();
+        ImGui.Separator();
+
+        var enabled = _devDiagnostics.IsEnabled;
+        if (ImGui.Checkbox("Devモード（診断ログを記録）", ref enabled))
+        {
+            _configuration.DevModeEnabled = enabled;
+            _configuration.Save();
+            if (enabled)
+            {
+                _devDiagnostics.Record("Settings", "Devモードを有効にしました。");
+            }
+            else
+            {
+                _devDiagnostics.Clear();
+            }
+
+            _devDiagnosticsMessage = null;
+        }
+
+        if (!enabled)
+        {
+            return;
+        }
+
+        ImGui.TextUnformatted($"記録件数: {_devDiagnostics.EventCount} 件");
+        if (ImGui.Button("診断ログを保存＆コピー"))
+        {
+            try
+            {
+                var snapshot = _devDiagnostics.SaveSnapshot(_configDirectory, MainWindow.BuildInfo,
+                    _titleScreenBackgroundService.GetDevState().Concat(_charaSelectService.GetDevState()), out _);
+                ImGui.SetClipboardText(snapshot);
+                _devDiagnosticsMessage = "dev-diagnostics-latest.txt に保存し、コピーしました。";
+            }
+            catch (Exception)
+            {
+                _devDiagnosticsMessage = "診断ログの保存またはコピーに失敗しました。";
+            }
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("クリア"))
+        {
+            _devDiagnostics.Clear();
+            _devDiagnosticsMessage = "記録をクリアしました。";
+        }
+
+        if (_devDiagnosticsMessage is { } message)
+        {
+            ImGui.TextUnformatted(message);
         }
     }
 

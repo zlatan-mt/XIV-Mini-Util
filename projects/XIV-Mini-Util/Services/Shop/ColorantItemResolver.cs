@@ -18,8 +18,6 @@ public sealed class ColorantItemResolver
     private readonly IGameGui _gameGui;
     private readonly ShopDataCache _shopDataCache;
     private readonly IPluginLog _pluginLog;
-    private bool _loggedColorantDebug;
-    private bool _loggedColorantTextDebug;
     private Dictionary<int, int>? _lastColorantNumericSnapshot;
     private List<int> _lastColorantNumericDiffIndices = new();
     private int _lastColorantSelectedIndex = -1;
@@ -37,11 +35,10 @@ public sealed class ColorantItemResolver
         _pluginLog = pluginLog;
     }
 
-    public void ResetNumericDiff(string reason)
+    public void ResetNumericDiff()
     {
         _lastColorantNumericSnapshot = null;
         _lastColorantNumericDiffIndices = new List<int>();
-        _pluginLog.Information($"[ColorantDebug] 数値差分をリセット: Reason={reason}");
     }
 
     public unsafe uint TryGetItemIdFromAgent()
@@ -54,16 +51,15 @@ public sealed class ColorantItemResolver
                 return 0;
             }
 
-            var stainId = agentColorant->CharaView.SelectedStain;
+            var stainId = agentColorant->CharaView.SelectedStain0;
             if (stainId == 0)
             {
-                // 右クリックのみの場合はSelectedStainが入らないことがあるため、他候補を探す
+                // 右クリックのみの場合はSelectedStain0が入らないことがあるため、他候補を探す
                 stainId = TryGetStainIdFromCharaView(agentColorant->CharaView);
             }
 
             if (stainId == 0)
             {
-                LogColorantDebugOnce(agentColorant);
                 return 0;
             }
 
@@ -139,15 +135,9 @@ public sealed class ColorantItemResolver
             return matches[0].ItemId;
         }
 
-        if (matches.Count > 1)
+        if (matches.Count == 0)
         {
-            var summary = string.Join(", ", matches.Select(m => $"[{m.Index}]={m.ItemId}"));
-            _pluginLog.Information($"[ColorantDebug] 染料候補: {summary}");
-        }
-        else if (matches.Count == 0)
-        {
-            var stainCandidates = new List<(int Index, byte StainId, uint ItemId)>();
-            var rawStainCandidates = new List<(int Index, byte StainId)>();
+            var stainCandidates = new List<(int Index, uint ItemId)>();
             for (var i = 0; i < count; i++)
             {
                 var value = addon->AtkValues[i];
@@ -157,15 +147,10 @@ public sealed class ColorantItemResolver
                     continue;
                 }
 
-                if (rawStainCandidates.Count < 12)
-                {
-                    rawStainCandidates.Add((i, stainId));
-                }
-
                 var itemId = _shopDataCache.GetItemIdFromStain(stainId);
                 if (itemId != 0)
                 {
-                    stainCandidates.Add((i, stainId, itemId));
+                    stainCandidates.Add((i, itemId));
                     if (stainCandidates.Count >= 12)
                     {
                         break;
@@ -186,44 +171,11 @@ public sealed class ColorantItemResolver
                 var preferred = stainCandidates.FirstOrDefault(m => m.Index == 14);
                 if (preferred.ItemId != 0)
                 {
-                    _pluginLog.Information($"[ColorantDebug] 染色ID候補からIndex=14を採用: Stain={preferred.StainId} ItemId={preferred.ItemId}");
                     _lastColorantDecisionItemId = preferred.ItemId;
                     _lastColorantDecisionTick = nowTick;
                     return preferred.ItemId;
                 }
-
-                var summary = string.Join(", ", stainCandidates.Select(m => $"[{m.Index}]=Stain:{m.StainId} ItemId:{m.ItemId}"));
-                _pluginLog.Information($"[ColorantDebug] 染色ID候補: {summary}");
             }
-            else if (rawStainCandidates.Count > 0)
-            {
-                var summary = string.Join(", ", rawStainCandidates.Select(m => $"[{m.Index}]=Stain:{m.StainId}"));
-                _pluginLog.Information($"[ColorantDebug] 染色ID候補(未解決): {summary}");
-            }
-
-            // 取得できる数値候補を限定的にログ出しして手掛かりを集める
-            var numericCandidates = new List<string>();
-            var limit = Math.Min((int)count, 60);
-            for (var i = 0; i < limit; i++)
-            {
-                var value = addon->AtkValues[i];
-                if (value.Type == FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.UInt && value.UInt != 0)
-                {
-                    numericCandidates.Add($"[{i}]=UInt:{value.UInt}");
-                }
-                else if (value.Type == FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.Int && value.Int > 0)
-                {
-                    numericCandidates.Add($"[{i}]=Int:{value.Int}");
-                }
-
-                if (numericCandidates.Count >= 12)
-                {
-                    break;
-                }
-            }
-
-            var numericSummary = numericCandidates.Count == 0 ? "<none>" : string.Join(", ", numericCandidates);
-            _pluginLog.Information($"[ColorantDebug] 染料候補なし: AtkValuesCount={count}, NumericCandidates={numericSummary}");
         }
 
         return 0;
@@ -258,173 +210,13 @@ public sealed class ColorantItemResolver
         return 0;
     }
 
-    private unsafe void LogColorantDebugOnce(AgentColorant* agentColorant)
-    {
-        if (_loggedColorantDebug)
-        {
-            return;
-        }
-
-        _loggedColorantDebug = true;
-
-        try
-        {
-            var selected = agentColorant->CharaView.SelectedStain;
-            _pluginLog.Information($"[ColorantDebug] SelectedStain={selected}");
-
-            var charaView = agentColorant->CharaView;
-            LogStructFields(charaView, "CharaView");
-            LogStructNumericFields(charaView, "CharaView");
-            LogStructFieldsRecursive(charaView, "CharaView", 2, false);
-
-            // Agent本体にも手がかりがある可能性があるため、広めに調査する
-            var agentValue = *agentColorant;
-            LogStructFields(agentValue, "AgentColorant");
-            LogStructNumericFields(agentValue, "AgentColorant");
-            LogStructFieldsRecursive(agentValue, "AgentColorant", 2, false);
-        }
-        catch (Exception ex)
-        {
-            _pluginLog.Warning(ex, "ColorantDebugの出力に失敗しました。");
-        }
-    }
-
-    private void LogStructFields<T>(T value, string label) where T : struct
-    {
-        var fields = typeof(T).GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-        foreach (var field in fields.Where(field =>
-            field.Name.Contains("Stain", StringComparison.OrdinalIgnoreCase)
-            || field.Name.Contains("Color", StringComparison.OrdinalIgnoreCase)
-            || field.Name.Contains("Dye", StringComparison.OrdinalIgnoreCase)))
-        {
-            try
-            {
-                var fieldValue = field.GetValueDirect(__makeref(value));
-                _pluginLog.Information($"[ColorantDebug] {label}.{field.Name}={fieldValue}");
-            }
-            catch
-            {
-                // 反射読み取りに失敗しても調査を継続する
-            }
-        }
-    }
-
-    private void LogStructNumericFields<T>(T value, string label) where T : struct
-    {
-        var fields = typeof(T).GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-        var logged = 0;
-
-        foreach (var field in fields)
-        {
-            if (logged >= 60)
-            {
-                break;
-            }
-
-            var fieldType = field.FieldType;
-            if (!IsNumericFieldType(fieldType))
-            {
-                continue;
-            }
-
-            try
-            {
-                var fieldValue = field.GetValueDirect(__makeref(value));
-                _pluginLog.Information($"[ColorantDebug] {label}.{field.Name}={fieldValue}");
-                logged++;
-            }
-            catch
-            {
-                // 反射読み取りに失敗しても調査を継続する
-            }
-        }
-    }
-
-    private static bool IsNumericFieldType(Type fieldType)
-    {
-        return fieldType == typeof(byte)
-            || fieldType == typeof(sbyte)
-            || fieldType == typeof(short)
-            || fieldType == typeof(ushort)
-            || fieldType == typeof(int)
-            || fieldType == typeof(uint)
-            || fieldType == typeof(long)
-            || fieldType == typeof(ulong);
-    }
-
-    private void LogStructFieldsRecursive(object value, string label, int depth, bool parentHasKeyword)
-    {
-        if (depth < 0)
-        {
-            return;
-        }
-
-        var valueType = value.GetType();
-        var fields = valueType.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-        foreach (var field in fields)
-        {
-            if (field.FieldType.IsPointer)
-            {
-                continue;
-            }
-
-            var fieldName = field.Name;
-            var hasKeyword = parentHasKeyword || FieldNameHasKeyword(fieldName);
-
-            object? fieldValue;
-            try
-            {
-                fieldValue = field.GetValue(value);
-            }
-            catch
-            {
-                continue;
-            }
-
-            if (field.FieldType.IsEnum || IsNumericFieldType(field.FieldType))
-            {
-                if (hasKeyword || FieldNameHasKeyword(fieldName))
-                {
-                    _pluginLog.Information($"[ColorantDebug] {label}.{fieldName}={fieldValue}");
-                }
-                continue;
-            }
-
-            if (field.FieldType.IsValueType)
-            {
-                if (depth == 0)
-                {
-                    continue;
-                }
-
-                var nextLabel = $"{label}.{fieldName}";
-                if (fieldValue != null)
-                {
-                    LogStructFieldsRecursive(fieldValue, nextLabel, depth - 1, hasKeyword);
-                }
-            }
-        }
-    }
-
-    private static bool FieldNameHasKeyword(string fieldName)
-    {
-        return fieldName.Contains("Stain", StringComparison.OrdinalIgnoreCase)
-            || fieldName.Contains("Color", StringComparison.OrdinalIgnoreCase)
-            || fieldName.Contains("Dye", StringComparison.OrdinalIgnoreCase)
-            || fieldName.Contains("Colorant", StringComparison.OrdinalIgnoreCase)
-            || fieldName.Contains("Selected", StringComparison.OrdinalIgnoreCase)
-            || fieldName.Contains("Hover", StringComparison.OrdinalIgnoreCase);
-    }
-
     private unsafe uint GetItemIdFromAddonText(AtkUnitBase* addon, ushort count)
     {
         var labelCandidates = new List<string>();
-        var textCandidates = new List<string>();
         var allStrings = new List<(int Index, string Text)>();
         var labelIndexMap = new Dictionary<int, string>();
         var labelIndexList = new List<(int Index, string Label)>();
         var itemLabelIndexList = new List<(int Index, string Label, uint ItemId)>();
-        var itemTextCandidates = new List<string>();
         var numericCandidates = new List<(int Index, int Value)>();
         var colorantItemCandidates = new List<(int Index, uint ItemId)>();
 
@@ -469,15 +261,6 @@ public sealed class ColorantItemResolver
                     continue;
                 }
 
-                if (!ColorantItemTextParser.IsIgnorableUiText(sanitized) && itemTextCandidates.Count < 20)
-                {
-                    itemTextCandidates.Add($"[{i}] {sanitized}");
-                }
-
-                if (textCandidates.Count < 20)
-                {
-                    textCandidates.Add($"[{i}] {value.Type} {sanitized}");
-                }
                 continue;
             }
 
@@ -513,7 +296,7 @@ public sealed class ColorantItemResolver
         }
 
         if (colorantSelectedId == 0
-            && TryFindSelectedColorantLabelByIndex(addon, count, labelIndexMap, labelIndexList, _pluginLog, out var indexedLabel, out var indexedColorantIndex))
+            && TryFindSelectedColorantLabelByIndex(addon, count, labelIndexMap, labelIndexList, out var indexedLabel, out var indexedColorantIndex))
         {
             // 選択Indexが確定している場合は、数値候補ブロックからItemIdを対応付ける
             var mappedItemId = TryMapColorantItemIdByIndex(indexedColorantIndex, labelIndexList.Count, colorantItemCandidates);
@@ -550,11 +333,6 @@ public sealed class ColorantItemResolver
         }
 
         var colorantChanged = HasColorantSelectionChanged(colorantSelectedIndex, colorantSelectedLabel);
-        if (hasColorantSelection && hasItemSelection)
-        {
-            _pluginLog.Information($"[ColorantDebug] 両方候補: Colorant={colorantSelectedId}({colorantSelectedLabel}) Item={itemSelectedId}({itemSelectedLabel})");
-        }
-
         if (hasItemSelection
             && itemSelectedId != 0
             && itemDiffIndex >= 200
@@ -595,15 +373,9 @@ public sealed class ColorantItemResolver
                 return resolvedId;
             }
 
-            if (TryFindSelectedIndex(addon, count, itemLabelIndexList.Count, _pluginLog, out var itemSelectedIndex))
+            if (TryFindSelectedIndex(addon, count, itemLabelIndexList.Count, out var itemSelectedIndex))
             {
                 var adjustedIndex = itemSelectedIndex > 0 ? itemSelectedIndex - 1 : itemSelectedIndex;
-                if (adjustedIndex != itemSelectedIndex)
-                {
-                    _pluginLog.Information($"[ColorantDebug] 選択Index補正: {itemSelectedIndex} -> {adjustedIndex}");
-                }
-
-                LogItemIndexWindow(_pluginLog, adjustedIndex, itemLabelIndexList);
                 var mappedItemId = MapItemIdBySelectedIndex(adjustedIndex, itemLabelIndexList, out var mappedLabel);
                 if (mappedItemId != 0)
                 {
@@ -612,23 +384,6 @@ public sealed class ColorantItemResolver
                 }
             }
         }
-        if (itemLabelIndexList.Count > 0)
-        {
-            var labelSummary = string.Join(", ", itemLabelIndexList.Take(12).Select(entry => $"{entry.Index}:{entry.Label}"));
-            _pluginLog.Information($"[ColorantDebug] アイテムラベル候補: {labelSummary}");
-        }
-
-        if (itemTextCandidates.Count > 0)
-        {
-            _pluginLog.Information($"[ColorantDebug] アイテム文字列候補: {string.Join(", ", itemTextCandidates)}");
-        }
-
-        if (numericCandidates.Count > 0)
-        {
-            var summary = string.Join(", ", numericCandidates.Take(12).Select(c => $"[{c.Index}]={c.Value}"));
-            _pluginLog.Information($"[ColorantDebug] 数値候補: {summary}");
-        }
-
         foreach (var candidate in labelCandidates.Select(c => c[(c.IndexOf(']') + 1)..].Trim()))
         {
             if (string.IsNullOrWhiteSpace(candidate))
@@ -641,23 +396,6 @@ public sealed class ColorantItemResolver
             {
                 _pluginLog.Information($"ColorantAddon文字列経由でItemId取得: {itemId} (Text={candidate})");
                 return itemId;
-            }
-        }
-
-        if (!_loggedColorantTextDebug)
-        {
-            _loggedColorantTextDebug = true;
-            if (labelCandidates.Count > 0)
-            {
-                _pluginLog.Information($"[ColorantDebug] カララント文字列候補: {string.Join(", ", labelCandidates)}");
-            }
-            else if (textCandidates.Count > 0)
-            {
-                _pluginLog.Information($"[ColorantDebug] 文字列候補: {string.Join(", ", textCandidates)}");
-            }
-            else
-            {
-                _pluginLog.Information("[ColorantDebug] 文字列候補なし");
             }
         }
 
@@ -883,7 +621,6 @@ public sealed class ColorantItemResolver
         ushort count,
         Dictionary<int, string> labelIndexMap,
         List<(int Index, string Label)> labelIndexList,
-        IPluginLog pluginLog,
         out string label,
         out int selectedIndex)
     {
@@ -927,7 +664,6 @@ public sealed class ColorantItemResolver
                 {
                     label = labelIndexList[candidate].Label;
                     selectedIndex = candidate;
-                    LogColorantIndexWindow(pluginLog, candidate, labelIndexList);
                     return true;
                 }
             }
@@ -947,7 +683,6 @@ public sealed class ColorantItemResolver
         AtkUnitBase* addon,
         ushort count,
         int listCount,
-        IPluginLog pluginLog,
         out int selectedIndex)
     {
         selectedIndex = -1;
@@ -991,49 +726,7 @@ public sealed class ColorantItemResolver
             selectedIndex = candidate;
         }
 
-        if (selectedIndex >= 0)
-        {
-            return true;
-        }
-
-        pluginLog.Warning("[ColorantDebug] 選択Indexの取得に失敗しました。");
-        return false;
-    }
-
-    private static void LogColorantIndexWindow(IPluginLog pluginLog, int index, List<(int Index, string Label)> labelIndexList)
-    {
-        if (index < 0 || labelIndexList.Count == 0)
-        {
-            return;
-        }
-
-        var start = Math.Max(0, index - 2);
-        var end = Math.Min(labelIndexList.Count - 1, index + 2);
-        var window = new List<string>();
-        for (var i = start; i <= end; i++)
-        {
-            window.Add($"{i}:{labelIndexList[i].Label}");
-        }
-
-        pluginLog.Information($"[ColorantDebug] 選択Index={index} 周辺ラベル: {string.Join(", ", window)}");
-    }
-
-    private static void LogItemIndexWindow(IPluginLog pluginLog, int index, List<(int Index, string Label, uint ItemId)> labelIndexList)
-    {
-        if (index < 0 || labelIndexList.Count == 0)
-        {
-            return;
-        }
-
-        var start = Math.Max(0, index - 2);
-        var end = Math.Min(labelIndexList.Count - 1, index + 2);
-        var window = new List<string>();
-        for (var i = start; i <= end; i++)
-        {
-            window.Add($"{i}:{labelIndexList[i].Label}");
-        }
-
-        pluginLog.Information($"[ColorantDebug] 選択Index={index} 周辺アイテム: {string.Join(", ", window)}");
+        return selectedIndex >= 0;
     }
 
     private static uint TryMapColorantItemIdByIndex(
@@ -1167,9 +860,6 @@ public sealed class ColorantItemResolver
         }
 
         diffIndex = candidate.Index;
-        _pluginLog.Information($"[ColorantDebug] アイテム選択候補: DiffIndex={candidate.Index} Value={candidate.Value} ListCount={listCount}");
-        _pluginLog.Information($"[ColorantDebug] 差分Index一覧: {string.Join(", ", _lastColorantNumericDiffIndices)}");
-        LogItemIndexWindow(_pluginLog, candidate.Value, itemLabels);
         var mappedId = MapItemIdBySelectedIndex(candidate.Value, itemLabels, out var mappedLabel);
         if (mappedId == 0
             || mappedLabel.StartsWith("カララント:", StringComparison.Ordinal)
@@ -1263,7 +953,6 @@ public sealed class ColorantItemResolver
             return;
         }
 
-        var diffs = new List<string>();
         var diffIndices = new List<int>();
         foreach (var (index, value) in snapshot)
         {
@@ -1272,17 +961,11 @@ public sealed class ColorantItemResolver
                 continue;
             }
 
-            diffs.Add($"[{index}] {(_lastColorantNumericSnapshot.TryGetValue(index, out previous) ? previous : 0)} -> {value}");
             diffIndices.Add(index);
-            if (diffs.Count >= 12)
+            if (diffIndices.Count >= 12)
             {
                 break;
             }
-        }
-
-        if (diffs.Count > 0)
-        {
-            _pluginLog.Information($"[ColorantDebug] 数値差分: {string.Join(", ", diffs)}");
         }
 
         _lastColorantNumericSnapshot = snapshot;

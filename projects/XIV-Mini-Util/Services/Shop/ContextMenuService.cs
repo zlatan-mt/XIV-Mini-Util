@@ -67,7 +67,7 @@ public sealed class ContextMenuService : IDisposable
         if (addonName == "ColorantColoring")
         {
             // 右クリックごとに差分状態を初期化し、前回の差分が次回に持ち越されないようにする。
-            _colorantItemResolver.ResetNumericDiff("ContextMenuOpened");
+            _colorantItemResolver.ResetNumericDiff();
         }
 
         if (args.Target == null || !TryGetItemContext(args.Target, addonName, out var itemContext))
@@ -80,12 +80,6 @@ public sealed class ContextMenuService : IDisposable
         var hasData = _shopDataCache.HasShopData(itemId);
         var isMarketable = IsMarketableItem(itemId);
         var label = BuildMenuLabel(isReady, hasData);
-
-        // 販売データがない場合は診断ログを出力
-        if (isReady && !hasData)
-        {
-            _shopDataCache.LogMissingItemDiagnostics(itemId);
-        }
 
         // MenuItemはNameとOnClickedを明示的に設定する
         // PrefixCharを設定して警告を回避（大文字でボックスレターアイコンになる）

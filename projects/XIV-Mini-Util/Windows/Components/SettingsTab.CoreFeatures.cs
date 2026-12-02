@@ -178,45 +178,6 @@ public sealed partial class SettingsTab
         }
     }
 
-    private void DrawChecklistSettings()
-    {
-        ImGui.Text("日課チェックリスト");
-        ImGui.Separator();
-
-        var checklistEnabled = _configuration.ChecklistFeatureEnabled;
-        if (ImGui.Checkbox("チェックリスト機能を有効化", ref checklistEnabled))
-        {
-            _configuration.ChecklistFeatureEnabled = checklistEnabled;
-            _configuration.Save();
-        }
-
-        var discordEnabled = _configuration.ChecklistDiscordNotificationEnabled;
-        if (ImGui.Checkbox("チェックリストのDiscord通知を有効化", ref discordEnabled))
-        {
-            _configuration.ChecklistDiscordNotificationEnabled = discordEnabled;
-            _configuration.Save();
-        }
-
-        var weeklyResetDay = _configuration.ChecklistWeeklyResetDay;
-        if (ImGui.BeginCombo("週次リセット曜日", weeklyResetDay.ToString()))
-        {
-            foreach (DayOfWeek day in Enum.GetValues(typeof(DayOfWeek)))
-            {
-                var selected = day == weeklyResetDay;
-                if (ImGui.Selectable(day.ToString(), selected))
-                {
-                    _configuration.ChecklistWeeklyResetDay = day;
-                    _configuration.Save();
-                }
-            }
-            ImGui.EndCombo();
-        }
-
-        ImGui.Spacing();
-        ImGui.TextDisabled("チェックリストタブで各項目の時刻・通知先を個別設定できます。");
-
-    }
-
     private static string GetTargetModeLabel(DesynthTargetMode mode)
     {
         return mode switch

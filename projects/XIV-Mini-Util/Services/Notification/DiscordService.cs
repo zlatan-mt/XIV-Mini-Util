@@ -88,38 +88,6 @@ public class DiscordService : IDisposable
         }
     }
 
-    // [Deprecated] 帰還通知 - 出航通知に置き換え
-    // public async Task SendVoyageCompletionAsync(string characterName, List<string> submarineNames, DateTime returnTime)
-    // {
-    //     if (!_configuration.SubmarineNotificationEnabled || string.IsNullOrWhiteSpace(_configuration.DiscordWebhookUrl))
-    //     {
-    //         return;
-    //     }
-    //
-    //     var payload = new DiscordNotificationPayload
-    //     {
-    //         Username = "XIV Mini Util",
-    //         Embeds = new List<DiscordEmbed>
-    //         {
-    //             new DiscordEmbed
-    //             {
-    //                 Title = "潜水艦帰還通知 (Submarine Returned)",
-    //                 Color = 0x0099FF,
-    //                 Fields = new List<DiscordField>
-    //                 {
-    //                     new DiscordField { Name = "Character", Value = characterName, Inline = true },
-    //                     new DiscordField { Name = "Submarines", Value = string.Join(", ", submarineNames), Inline = false },
-    //                     new DiscordField { Name = "Time", Value = returnTime.ToString("yyyy/MM/dd HH:mm"), Inline = true }
-    //                 },
-    //                 Timestamp = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
-    //                 Footer = new DiscordFooter { Text = "XIV Mini Util" }
-    //             }
-    //         }
-    //     };
-    //
-    //     await SendPayloadAsync(payload);
-    // }
-
     /// <summary>
     /// 全艦出航時の通知を送信する
     /// </summary>
@@ -190,32 +158,6 @@ public class DiscordService : IDisposable
                     Color = 0xFFA500, // Orange
                     Timestamp = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
                     Footer = new DiscordFooter { Text = $"{relativeTimeText}•{MainWindow.BuildInfo}" }
-                }
-            }
-        };
-
-        await SendPayloadAsync(payload);
-    }
-
-    public async Task SendChecklistReminderAsync(string itemTitle, string cycleLabel)
-    {
-        if (string.IsNullOrWhiteSpace(_configuration.DiscordWebhookUrl))
-        {
-            return;
-        }
-
-        var payload = new DiscordNotificationPayload
-        {
-            Username = "XIV Mini Util",
-            Embeds = new List<DiscordEmbed>
-            {
-                new DiscordEmbed
-                {
-                    Title = $"Checklist Reminder ({cycleLabel})",
-                    Description = $"未完了: {itemTitle}",
-                    Color = 0x4CAF50,
-                    Timestamp = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
-                    Footer = new DiscordFooter { Text = $"XIV Mini Util • {MainWindow.BuildInfo}" }
                 }
             }
         };

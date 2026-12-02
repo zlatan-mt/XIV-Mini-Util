@@ -13,9 +13,11 @@ namespace XivMiniUtil.Services.TitleBackground;
 public sealed unsafe partial class TitleScreenBackgroundService
 {
     private readonly TitleBackgroundLoginWaitBackdropState _loginWaitBackdrop = new();
-    private IAddonLifecycle? _backdropAddonLifecycle;
+    private readonly IAddonLifecycle _backdropAddonLifecycle;
+    private bool _backdropRegistered;
+    private uint _rejectedConfirmationDialogAddonId;
 
-    private void InitializeLoginWaitBackdrop(IAddonLifecycle addonLifecycle)
+    private void LoadLoginConfirmationPrompts()
     {
         // Game-owned localized login confirmations: normal, world visit, DC visit, appearance edit.
         foreach (var id in new uint[] { 25, 95, 96, 629 })
@@ -24,48 +26,52 @@ public sealed unsafe partial class TitleScreenBackgroundService
             if (row is { } entry && TitleBackgroundLoginConfirmationPrompt.Create(entry.Text) is { } prompt)
                 _loginWaitBackdrop.ConfirmationPrompts.Add(prompt);
         }
-        _backdropAddonLifecycle = addonLifecycle;
-        addonLifecycle.RegisterListener(AddonEvent.PreDraw, "Filter", OnLoginWaitBackdropDraw);
-        addonLifecycle.RegisterListener(AddonEvent.PreHide, OnLoginWaitDialogClosed);
-        addonLifecycle.RegisterListener(AddonEvent.PreClose, OnLoginWaitDialogClosed);
-        addonLifecycle.RegisterListener(AddonEvent.PreFinalize, OnLoginWaitDialogClosed);
-        _charaSelectService?.SetLoginWaitDialogObserver(OnLoginWaitDialogOpened);
-        _log.Information("[XMU BG] Login backdrop handler loaded. revision=confirm-and-queue-v2, confirmationTemplates={Count}",
-            _loginWaitBackdrop.ConfirmationPrompts.Count);
+    }
+
+    private void RegisterLoginWaitBackdrop()
+    {
+        _backdropRegistered = true;
+        _backdropAddonLifecycle.RegisterListener(AddonEvent.PreDraw, "Filter", OnLoginWaitBackdropDraw);
+        _backdropAddonLifecycle.RegisterListener(AddonEvent.PreHide, OnLoginWaitDialogClosed);
+        _backdropAddonLifecycle.RegisterListener(AddonEvent.PreClose, OnLoginWaitDialogClosed);
+        _backdropAddonLifecycle.RegisterListener(AddonEvent.PreFinalize, OnLoginWaitDialogClosed);
+        _charaSelectService.SetLoginWaitDialogObserver(OnLoginWaitDialogOpened);
     }
 
     private void DisposeLoginWaitBackdrop()
     {
-        _charaSelectService?.SetLoginWaitDialogObserver(null);
-        _backdropAddonLifecycle?.UnregisterListener(OnLoginWaitBackdropDraw, OnLoginWaitDialogClosed);
-        _loginWaitBackdrop.Reset();
+        _rejectedConfirmationDialogAddonId = 0;
+        if (!_backdropRegistered)
+            return;
+
+        _backdropRegistered = false;
+        _charaSelectService.SetLoginWaitDialogObserver(null);
+        _backdropAddonLifecycle.UnregisterListener(OnLoginWaitBackdropDraw, OnLoginWaitDialogClosed);
     }
 
     private bool CanRemoveLoginWaitBackdrop()
-        => !_hookLifecycle.Disposed && !_clientState.IsLoggedIn
-            && IsOverrideMutationBranchArmed() && _activeSceneOverride
-            && _charaSelectTitleBackgroundSessionActive
-            && !IsSavedViewSuppressedByAutomaticRun() && !_automaticCheck.PlacementProofArmed
-            && TryReadCurrentLobbyMap(out var map) && map == GameLobbyType.CharaSelect;
+        => _scene is { } scene && CanWriteScene(scene);
 
     private void OnLoginWaitDialogOpened(uint addonId)
     {
         _loginWaitBackdrop.ObserveDialog(CanRemoveLoginWaitBackdrop() ? addonId : 0);
-        if (_loginWaitBackdrop.DialogAddonId != 0)
-            _coldStartDiagnostic.RecordLoginWaitBackdrop(suppressed: false);
     }
 
     private void OnLoginWaitDialogClosed(AddonEvent _, AddonArgs args)
     {
-        if (_hookLifecycle.Disposed || _clientState.IsLoggedIn)
+        if (!IsPreLogin())
         {
             _loginWaitBackdrop.Reset();
+            _rejectedConfirmationDialogAddonId = 0;
             return;
         }
-        if (_loginWaitBackdrop.DialogAddonId == 0 || args.Addon.IsNull)
+        if (args.Addon.IsNull)
             return;
         var addon = (AtkUnitBase*)args.Addon.Address;
-        _loginWaitBackdrop.ForgetDialog(addon->Id);
+        if (addon->Id == _rejectedConfirmationDialogAddonId)
+            _rejectedConfirmationDialogAddonId = 0;
+        if (_loginWaitBackdrop.DialogAddonId != 0)
+            _loginWaitBackdrop.ForgetDialog(addon->Id);
     }
 
     private void OnLoginWaitBackdropDraw(AddonEvent _, AddonArgs args)
@@ -73,6 +79,7 @@ public sealed unsafe partial class TitleScreenBackgroundService
         if (!CanRemoveLoginWaitBackdrop())
         {
             _loginWaitBackdrop.Reset();
+            _rejectedConfirmationDialogAddonId = 0;
             return;
         }
 
@@ -80,6 +87,7 @@ public sealed unsafe partial class TitleScreenBackgroundService
         if (agent == null || agent->IsLoggedIn || agent->DialogAddonId is 0 or > ushort.MaxValue)
         {
             _loginWaitBackdrop.Reset();
+            _rejectedConfirmationDialogAddonId = 0;
             return;
         }
 
@@ -93,22 +101,27 @@ public sealed unsafe partial class TitleScreenBackgroundService
         var dialog = manager->GetAddonById((ushort)agent->DialogAddonId);
         if (agent->DialogAddonId != _loginWaitBackdrop.DialogAddonId)
         {
+            if (agent->DialogAddonId == _rejectedConfirmationDialogAddonId)
+                return;
             _loginWaitBackdrop.Reset();
             if (!TryObserveLoginConfirmation(dialog))
+            {
+                if (dialog != null && dialog->IsVisible)
+                    _rejectedConfirmationDialogAddonId = agent->DialogAddonId;
                 return;
+            }
+            _rejectedConfirmationDialogAddonId = 0;
         }
         var suppress = _loginWaitBackdrop.CanSuppress(agent->DialogAddonId,
             dialog != null && dialog->IsVisible, stage->Filter.NumActiveFilters,
             stage->Filter.NumActiveSystemFilters, filter->RequestingAddonIds);
-        _coldStartDiagnostic.RecordLoginWaitBackdrop(suppress, _loginWaitBackdrop.Kind);
         if (!suppress)
             return;
 
         // Skip only the backdrop's draw. Keep modal ownership, collisions and the dialog intact.
         args.PreventOriginal();
         if (!_loginWaitBackdrop.SuppressionObserved)
-            _log.Information("[XMU BG] Login backdrop drawing suppressed. kind={Kind}; modal input preserved",
-                _loginWaitBackdrop.Kind);
+            RecordDevEvent("login-backdrop-suppressed");
         _loginWaitBackdrop.MarkSuppressed();
     }
 

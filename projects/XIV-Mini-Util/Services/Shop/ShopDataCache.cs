@@ -6,7 +6,6 @@ using Dalamud.Plugin.Services;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
 using System.Threading;
-using XivMiniUtil;
 
 namespace XivMiniUtil.Services.Shop;
 
@@ -15,7 +14,6 @@ public sealed class ShopDataCache : IDisposable
     private readonly IDataManager _dataManager;
     private readonly IPluginLog _pluginLog;
     private readonly Configuration _configuration;
-    private readonly ShopDataDiagnostics _diagnostics;
     private readonly ShopNameIndex _nameIndex;
     private readonly NpcLocationResolver _npcLocationResolver;
     private readonly EnpcDataShopResolver _enpcDataShopResolver;
@@ -30,7 +28,6 @@ public sealed class ShopDataCache : IDisposable
     private readonly Dictionary<uint, string> _itemNames = new();
     private readonly Dictionary<uint, string> _territoryNames = new();
     private readonly Dictionary<byte, uint> _stainToItemId = new();
-    private readonly HashSet<byte> _loggedStainDiagnostics = new();
     private readonly List<ShopTerritoryGroup> _territoryGroups = new();
     private HashSet<uint>? _stainItemIds;
     private ExcelSheet<Item>? _itemSheet;
@@ -53,7 +50,6 @@ public sealed class ShopDataCache : IDisposable
         _dataManager = dataManager;
         _pluginLog = pluginLog;
         _configuration = configuration;
-        _diagnostics = new ShopDataDiagnostics(dataManager, pluginLog);
         _nameIndex = new ShopNameIndex(dataManager);
         _npcLocationResolver = new NpcLocationResolver(dataManager, pluginLog);
         _enpcDataShopResolver = new EnpcDataShopResolver();
@@ -155,11 +151,6 @@ public sealed class ShopDataCache : IDisposable
                 if (itemId == 0)
                 {
                     itemId = TryGetItemIdFromStainName(stainRow);
-                }
-
-                if (itemId == 0)
-                {
-                    LogStainRowDiagnostics(stainId, stainRow);
                 }
             }
         }
@@ -328,66 +319,6 @@ public sealed class ShopDataCache : IDisposable
         return _nameIndex.GetItemIdFromStainName(stainName);
     }
 
-    private void LogStainRowDiagnostics(byte stainId, Stain stainRow)
-    {
-        if (!_loggedStainDiagnostics.Add(stainId))
-        {
-            return;
-        }
-
-        try
-        {
-            var rowType = stainRow.GetType();
-            var properties = rowType.GetProperties()
-                .Where(p => p.GetIndexParameters().Length == 0)
-                .ToArray();
-
-            var propertyNames = string.Join(", ", properties.Select(p => p.Name));
-                LogVerbose($"[StainDebug] StainRow#{stainId} properties: {propertyNames}");
-
-            foreach (var property in properties)
-            {
-                if (!PropertyNameHasKeyword(property.Name))
-                {
-                    continue;
-                }
-
-                object? value;
-                try
-                {
-                    value = property.GetValue(stainRow);
-                }
-                catch
-                {
-                    continue;
-                }
-
-                var rowId = TryGetRowId(value);
-                if (rowId is { } id && id != 0)
-                {
-                    LogVerbose($"[StainDebug] StainRow#{stainId} {property.Name} RowId={id}");
-                }
-                else if (value != null)
-                {
-                    LogVerbose($"[StainDebug] StainRow#{stainId} {property.Name}={value}");
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            _pluginLog.Warning(ex, "StainRow診断の出力に失敗しました。");
-        }
-    }
-
-    private static bool PropertyNameHasKeyword(string name)
-    {
-        return name.Contains("Item", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Stain", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Dye", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Color", StringComparison.OrdinalIgnoreCase);
-    }
-
-
     private string GetItemNameFromSheet(uint itemId)
     {
         if (itemId == 0)
@@ -495,32 +426,6 @@ public sealed class ShopDataCache : IDisposable
         }
 
         return null;
-    }
-
-    /// <summary>
-    /// 検索実行時にアイテムの販売場所詳細をログ出力（デバッグ用）
-    /// </summary>
-    public void LogSearchDiagnostics(uint itemId)
-    {
-        var locations = GetShopLocations(itemId);
-        var itemName = GetItemName(itemId);
-        _diagnostics.LogSearchDiagnostics(
-            itemId,
-            _isInitialized,
-            locations,
-            itemName,
-            _gilShopNpcInfos,
-            ShopLocationValidator.IsValid);
-    }
-
-    public void LogMissingItemDiagnostics(uint itemId)
-    {
-        _diagnostics.LogMissingItemDiagnostics(
-            itemId,
-            _isInitialized,
-            _gilShopNpcInfos,
-            _specialShopNpcInfos,
-            ShopLocationValidator.IsValid);
     }
 
     private Task StartBuildAsync(bool rebuild, string reason)
@@ -1008,7 +913,6 @@ public sealed class ShopDataCache : IDisposable
         _itemNames.Clear();
         _territoryNames.Clear();
         _stainToItemId.Clear();
-        _loggedStainDiagnostics.Clear();
         _stainItemIds = null;
         _gilShopNpcInfos = new Dictionary<uint, List<NpcShopInfo>>();
         _specialShopNpcInfos = new Dictionary<uint, List<NpcShopInfo>>();
@@ -1018,7 +922,6 @@ public sealed class ShopDataCache : IDisposable
         _territoryGroupsDirty = true;
         _territoryGroups.Clear();
         _nameIndex.Reset();
-        _diagnostics.Reset();
     }
 
     private void UpdateBuildStatus(ShopCacheBuildState state, string phase, string message, int processed = 0, int total = 0)

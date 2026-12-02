@@ -13,10 +13,10 @@
     <DalamudPluginInternalName>XivMiniUtil</DalamudPluginInternalName>
     <DalamudPluginName>XIV Mini Util</DalamudPluginName>
     <DalamudPluginAuthor>zlatan-mt</DalamudPluginAuthor>
-    <DalamudPluginDescription>キャラ選択画面の背景変更、マテリア操作・分解、販売場所・価格検索、日課と潜水艦の管理を支援します。</DalamudPluginDescription>
+    <DalamudPluginDescription>キャラ選択画面の背景変更、マテリア操作・分解、販売場所・価格検索、潜水艦の管理を支援します。</DalamudPluginDescription>
     <Name>XIV Mini Util</Name>
     <Author>zlatan-mt</Author>
-    <Description>キャラ選択画面の背景変更、マテリア操作・分解、販売場所・価格検索、日課と潜水艦の管理を支援します。</Description>
+    <Description>キャラ選択画面の背景変更、マテリア操作・分解、販売場所・価格検索、潜水艦の管理を支援します。</Description>
     <Punchline>キャラ選択の背景変更と日々の操作を支援します。</Punchline>
     <InternalName>XivMiniUtil</InternalName>
     <AssemblyName>XivMiniUtil</AssemblyName>

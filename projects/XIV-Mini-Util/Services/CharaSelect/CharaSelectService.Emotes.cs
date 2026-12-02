@@ -11,6 +11,32 @@ namespace XivMiniUtil.Services.CharaSelect;
 
 public sealed unsafe partial class CharaSelectService
 {
+    private bool TryGetEmote(uint emoteId, out Emote emote)
+    {
+        try
+        {
+            var emoteSheet = _dataManager.GetExcelSheet<Emote>();
+            emote = emoteSheet.GetRow(emoteId);
+            return true;
+        }
+        catch
+        {
+            emote = default;
+            return false;
+        }
+    }
+
+    private static ushort GetTimelineRowId(Emote emote, int index)
+    {
+        if (index < 0 || index >= emote.ActionTimeline.Count)
+        {
+            return 0;
+        }
+
+        var rowId = emote.ActionTimeline[index].RowId;
+        return rowId > ushort.MaxValue ? (ushort)0 : (ushort)rowId;
+    }
+
     private void SaveExecutedEmote(uint emoteId)
     {
         var contentId = _playerState.ContentId;
@@ -27,6 +53,8 @@ public sealed unsafe partial class CharaSelectService
 
         _configuration.CharaSelectLastRecordedEmotes[contentId] = saveEmoteId;
         _configuration.Save();
+        if (_devDiagnostics.IsEnabled)
+            _devDiagnostics.Record("CharaSelect", $"emote-recorded {saveEmoteId}");
     }
 
     private void SelectPreset(Func<Dictionary<ulong, List<uint>>, Dictionary<ulong, int>, ulong, bool> selector)
@@ -48,6 +76,7 @@ public sealed unsafe partial class CharaSelectService
 
     private void ReplayAfterActivePresetChanged()
     {
+        RecordDevEvent("emote-preset-changed");
         ClearReplayState();
         if (!_clientState.IsLoggedIn)
         {
@@ -228,6 +257,8 @@ public sealed unsafe partial class CharaSelectService
         }
 
         _replayTracker.MarkReplayed(entry.ContentId, emoteId, (nint)character);
+        if (_devDiagnostics.IsEnabled)
+            _devDiagnostics.Record("CharaSelect", $"emote-replayed {emoteId}");
         return true;
     }
 
@@ -275,7 +306,7 @@ public sealed unsafe partial class CharaSelectService
             return;
         }
 
-        MarkSceneEmoteReplay(PlayEmote(emoteId));
+        PlayEmote(emoteId);
     }
 
     private void ScheduleDelayedReplay()
@@ -359,7 +390,7 @@ public sealed unsafe partial class CharaSelectService
             return;
         }
 
-        MarkSceneEmoteReplay(PlayEmote(_delayedReplayEmoteId));
+        PlayEmote(_delayedReplayEmoteId);
     }
 
     private void ClearReplayState()

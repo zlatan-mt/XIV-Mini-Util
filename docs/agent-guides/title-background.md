@@ -1,5 +1,8 @@
 # Agent guide — Title Background / Character Select 恒久契約
 
+> **現在のステータス（2026-12-02 スリム化・Devモード一本化後）**: **本番コアのみ維持・原則凍結（maintenance-only）**。
+> ログイン背景機能自体は削除・無効化せず今後もそのまま利用を継続する。旧来の巨大診断群（OneClick / QuickCheck / Timeline / ColdStart自動録画 / Probes / V2 / FixOn）は撤去し、必要時のみ既定 OFF の統一 `DevDiagnosticsService`（設定 > バックアップ > Devモード）から「診断ログを保存＆コピー」で取得する構成へ簡素化済み。編集・調査を再開してよいのは、①大型パッチ等によるビルド破損・クラッシュ・致命的不具合の最小限の復旧、②ユーザーの明示的な指示がある場合のみ。再開時は以下の安全境界と最小UI契約をすべて維持する。
+
 **いつ読むか**: Title Background / Character Select フィーチャーに触れるときだけ。root
 `AGENTS.md` からここへ conditional route される。この契約はフィーチャー横断で、
 1つの directory subtree に収まらないため nested `AGENTS.md` ではなく通常ドキュメントとして置く。

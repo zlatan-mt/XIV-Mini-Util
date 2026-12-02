@@ -9,7 +9,6 @@ using Dalamud.Interface.Windowing;
 using System.Reflection;
 using ImGui = Dalamud.Bindings.ImGui.ImGui;
 using XivMiniUtil.Services.Common;
-using XivMiniUtil.Services.Checklist;
 using XivMiniUtil.Services.CharaSelect;
 using XivMiniUtil.Services.Desynth;
 using XivMiniUtil.Services.Market;
@@ -46,7 +45,6 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly SubmarineDataStorage _submarineDataStorage;
     private readonly DiscordService _discordService;
     private readonly SubmarineService _submarineService;
-    private readonly ChecklistService _checklistService;
     private readonly DutyReadyNotificationService _dutyReadyNotificationService;
     private readonly CharaSelectService _charaSelectService;
     private readonly TitleScreenBackgroundService _titleScreenBackgroundService;
@@ -80,7 +78,8 @@ public sealed partial class Plugin : IDalamudPlugin
 
         _configuration = pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
         _configuration.Initialize(pluginInterface);
-        var titleBackgroundColdStartBefore = TitleBackgroundColdStartDiagnosticLogic.CaptureOwnerSnapshot(_configuration);
+        var devDiagnostics = new DevDiagnosticsService(_configuration);
+        devDiagnostics.Record("Plugin", "プラグインの初期化を開始しました。");
 
         var inventoryService = new InventoryService(clientState, dataManager, pluginLog);
         var inventoryCacheService = new InventoryCacheService(inventoryService, pluginLog);
@@ -111,35 +110,12 @@ public sealed partial class Plugin : IDalamudPlugin
             _configuration,
             _submarineDataStorage,
             _discordService);
-        _checklistService = new ChecklistService(
-            framework,
-            _configuration,
-            chatGui,
-            _discordService,
-            pluginLog);
         _charaSelectService = new CharaSelectService(
-            gameInteropProvider,
-            framework,
-            clientState,
-            objectTable,
-            playerState,
-            dataManager,
-            pluginLog,
-            _configuration);
+            gameInteropProvider, framework, clientState, objectTable, playerState, dataManager, pluginLog,
+            _configuration, devDiagnostics);
         _titleScreenBackgroundService = new TitleScreenBackgroundService(
-            gameInteropProvider,
-            sigScanner,
-            addonLifecycle,
-            framework,
-            clientState,
-            objectTable,
-            dataManager,
-            pluginLog,
-            pluginInterface.ConfigDirectory.FullName,
-            _configuration,
-            _charaSelectService,
-            isDevPlugin: pluginInterface.IsDev);
-        _titleScreenBackgroundService.StartColdStartDiagnostic(titleBackgroundColdStartBefore);
+            gameInteropProvider, sigScanner, addonLifecycle, framework, clientState, dataManager, pluginLog,
+            _configuration, _charaSelectService, devDiagnostics);
         _materiaService = new MateriaExtractService(
             framework,
             condition,
@@ -200,7 +176,8 @@ public sealed partial class Plugin : IDalamudPlugin
             inventoryCacheService,
             _shopDataCache,
             _shopSearchService,
-            _checklistService,
+            devDiagnostics,
+            pluginInterface.ConfigDirectory.FullName,
             _submarineDataStorage,
             _discordService,
             _dutyReadyNotificationService,
@@ -215,7 +192,6 @@ public sealed partial class Plugin : IDalamudPlugin
         _windowSystem.AddWindow(_shopSearchResultWindow);
 
         _pluginInterface.UiBuilder.Draw += _windowSystem.Draw;
-        _pluginInterface.UiBuilder.Draw += CopyPendingTitleBackgroundAutomaticCheckReport;
         _pluginInterface.UiBuilder.OpenMainUi += OpenMainWindow;
         _pluginInterface.UiBuilder.OpenConfigUi += OpenSettingsWindow;
 

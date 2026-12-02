@@ -6,6 +6,8 @@ namespace XivMiniUtil;
 
 public sealed partial class Configuration
 {
+    public bool DevModeEnabled { get; set; } = false;
+
     // マテリア精製設定
     public bool MateriaExtractEnabled { get; set; } = false;
     public bool MateriaFeatureEnabled { get; set; } = true;
@@ -72,6 +74,7 @@ public sealed partial class Configuration
         ShopSearchWindowEnabled = source.ShopSearchWindowEnabled;
         ShopSearchAutoTeleportEnabled = source.ShopSearchAutoTeleportEnabled;
         ShopSearchAreaPriority = source.ShopSearchAreaPriority?.ToList() ?? DefaultShopSearchAreaPriority.ToList();
+        DevModeEnabled = source.DevModeEnabled;
         ShopDataVerboseLogging = source.ShopDataVerboseLogging;
         UniversalisShowTopThreeListings = source.UniversalisShowTopThreeListings;
         UniversalisSearchRegionWide = source.UniversalisSearchRegionWide;
