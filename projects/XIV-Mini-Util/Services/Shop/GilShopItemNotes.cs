@@ -28,22 +28,36 @@ internal sealed class GilShopItemNotes
         return (int)item.Value.PriceMid;
     }
 
-    public string GetCondition(GilShopItem shopItem, ExcelSheet<Quest>? questSheet)
+    public string GetCondition(GilShopItem shopItem)
     {
-        // GilShopItemには直接クエスト条件がないため、状態クエストをチェック
-        var stateRequired = shopItem.StateRequired;
-        var patch = shopItem.Patch;
-
-        if (stateRequired != 0)
-        {
-            return $"条件ID: {stateRequired}";
-        }
-
-        if (patch != 0)
-        {
-            return $"パッチ {patch / 100f:0.0}以降";
-        }
-
-        return "条件なし";
+        var notes = new List<string>();
+        foreach (var quest in shopItem.QuestRequired)
+            AddQuest(notes, quest);
+        AddAchievement(notes, shopItem.AchievementRequired);
+        if (shopItem.StateRequired != 0)
+            notes.Add($"条件ID: {shopItem.StateRequired}");
+        AddPatch(notes, shopItem.Patch);
+        return Format(notes);
     }
+
+    internal static void AddQuest(List<string> notes, RowRef<Quest> quest)
+    {
+        if (quest.RowId != 0)
+            notes.Add($"クエスト: {quest.ValueNullable?.Name.ToString() ?? $"#{quest.RowId}"}");
+    }
+
+    internal static void AddAchievement(List<string> notes, RowRef<Achievement> achievement)
+    {
+        if (achievement.RowId != 0)
+            notes.Add($"アチーブメント: {achievement.ValueNullable?.Name.ToString() ?? $"#{achievement.RowId}"}");
+    }
+
+    internal static void AddPatch(List<string> notes, ushort patch)
+    {
+        if (patch != 0)
+            notes.Add($"パッチ {patch / 100m:0.00}以降");
+    }
+
+    internal static string Format(List<string> notes) =>
+        notes.Count == 0 ? "条件なし" : string.Join(" / ", notes);
 }

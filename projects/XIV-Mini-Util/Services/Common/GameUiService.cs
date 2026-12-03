@@ -2,11 +2,14 @@
 // Description: DalamudのGameGuiを通じてアドオン操作を行う
 // Reason: UI操作の責務をサービスに分離して保守性を高めるため
 // RELEVANT FILES: projects/XIV-Mini-Util/Services/GameUiConstants.cs, projects/XIV-Mini-Util/Services/MateriaExtractService.cs, projects/XIV-Mini-Util/Services/DesynthService.cs
+using System.Runtime.InteropServices;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using Lumina.Text.ReadOnly;
+using XivMiniUtil.Services.Materia;
 using AtkValueType = FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType;
 
 namespace XivMiniUtil.Services.Common;
@@ -92,12 +95,15 @@ public sealed class GameUiService
             && TryClickAddonButton(((AddonMaterializeDialog*)addon)->YesButton, addon);
     }
 
-    public unsafe bool TryConfirmMateriaRetrieveDialog()
+    internal unsafe bool TryConfirmMateriaRetrieveDialog(
+        nint ownedAddress,
+        MateriaRetrievalDialogGuard guard,
+        string? expectedItemName = null)
     {
         nint addonPtr = _gameGui.GetAddonByName(GameUiConstants.MateriaRetrieveDialogAddonName, 1);
-        if (addonPtr == nint.Zero)
+        if (addonPtr == nint.Zero || addonPtr != ownedAddress)
         {
-            _pluginLog.Warning($"アドオンが見つかりません: {GameUiConstants.MateriaRetrieveDialogAddonName}");
+            _pluginLog.Warning($"所有するアドオンが見つかりません: {GameUiConstants.MateriaRetrieveDialogAddonName}");
             return false;
         }
 
@@ -108,8 +114,57 @@ public sealed class GameUiService
             return false;
         }
 
-        // 回収サービスが要求直後に検出したダイアログだけから呼び出す。
+        if (!guard.Owns(addonPtr) || !MatchesMateriaRetrieveDialogText(&addon->AtkUnitBase, expectedItemName))
+            return false;
+
         return addon->FireCallbackInt(GameUiConstants.MateriaRetrieveConfirmCallbackValue);
+    }
+
+    internal static unsafe bool MatchesMateriaRetrieveDialogText(AtkUnitBase* addon, string? expectedItemName)
+    {
+        if (addon == null || string.IsNullOrWhiteSpace(expectedItemName)
+            || addon->AtkValues == null || addon->AtkValuesCount == 0)
+            return true;
+
+        var sawStringValue = false;
+        for (var i = 0; i < addon->AtkValuesCount; i++)
+        {
+            var value = addon->AtkValues[i];
+            if (value.Type is not (AtkValueType.String or AtkValueType.ConstString or AtkValueType.ManagedString)
+                || value.String.Value == null)
+                continue;
+
+            var text = DecodeAtkString(value.String.Value);
+            if (string.IsNullOrWhiteSpace(text))
+                continue;
+
+            sawStringValue = true;
+            if (text.Contains(expectedItemName, StringComparison.Ordinal))
+                return true;
+        }
+
+        return !sawStringValue;
+    }
+
+    private static unsafe string DecodeAtkString(byte* ptr)
+    {
+        var length = 0;
+        while (length < 4096 && ptr[length] != 0)
+            length++;
+
+        if (length == 0)
+            return string.Empty;
+
+        var bytes = new byte[length];
+        Marshal.Copy((nint)ptr, bytes, 0, length);
+        try
+        {
+            return new ReadOnlySeString(bytes).ExtractText();
+        }
+        catch
+        {
+            return System.Text.Encoding.UTF8.GetString(bytes);
+        }
     }
 
     internal unsafe bool TryConfirmDesynth(InventoryItemInfo expected)
@@ -146,7 +201,8 @@ public sealed class GameUiService
 
     private static unsafe bool MatchesSlot(InventoryItem* item, InventoryItemInfo expected) =>
         item != null && item->Container == expected.Container && item->Slot == expected.Slot
-        && item->ItemId == expected.ItemId && item->Flags == expected.Flags && item->Quantity == expected.Quantity;
+        && !item->IsSymbolic && item->ItemId == expected.ItemId && item->Flags == expected.Flags
+        && item->Quantity == expected.Quantity && InventoryItemIdentity.Capture(item) == expected.Identity;
 
     public unsafe bool IsSalvageResultOpen()
     {
@@ -249,7 +305,7 @@ public sealed class GameUiService
         }
 
         var container = manager->GetInventoryContainer(item.Container);
-        if (container == null)
+        if (container == null || !container->IsLoaded || item.Slot < 0 || item.Slot >= container->Size)
         {
             _pluginLog.Warning($"インベントリコンテナが見つかりません: {item.Container}");
             return false;
@@ -404,14 +460,14 @@ public sealed class GameUiService
 
     private static unsafe bool TryClickAddonButton(AtkComponentButton* button, AtkUnitBase* addon)
     {
-        if (addon == null || !addon->IsVisible || button == null || !button->IsEnabled
-            || button->AtkComponentBase.OwnerNode == null)
+        if (addon == null || !addon->IsVisible || button == null
+            || button->AtkComponentBase.OwnerNode == null || !button->IsEnabled)
         {
             return false;
         }
 
         var node = button->AtkComponentBase.OwnerNode;
-        var evt = node->AtkResNode.AtkEventManager.Event;
+        var evt = FindButtonClickEvent(node->AtkResNode.AtkEventManager.Event, &addon->AtkEventListener, &node->AtkResNode);
         if (evt == null)
         {
             return false;
@@ -419,5 +475,19 @@ public sealed class GameUiService
 
         addon->ReceiveEvent(evt->State.EventType, (int)evt->Param, evt);
         return true;
+    }
+
+    internal static unsafe AtkEvent* FindButtonClickEvent(AtkEvent* head, AtkEventListener* listener, AtkResNode* node)
+    {
+        for (var evt = head; evt != null; evt = evt->NextEvent)
+        {
+            if (evt->State.EventType == AtkEventType.ButtonClick && evt->Listener == listener
+                && evt->Target == &node->AtkEventTarget)
+            {
+                return evt;
+            }
+        }
+
+        return null;
     }
 }

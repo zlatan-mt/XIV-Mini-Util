@@ -14,39 +14,82 @@ public sealed unsafe partial class TitleScreenBackgroundService
 {
     private readonly TitleBackgroundLoginWaitBackdropState _loginWaitBackdrop = new();
     private readonly IAddonLifecycle _backdropAddonLifecycle;
-    private bool _backdropRegistered;
-    private uint _rejectedConfirmationDialogAddonId;
+    private bool _queueObserverRegistered;
+    private readonly HashSet<AddonEvent> _backdropListeners = [];
 
-    private void LoadLoginConfirmationPrompts()
+    private void LoadLoginConfirmationPrompts(ushort dialogId)
     {
-        // Game-owned localized login confirmations: normal, world visit, DC visit, appearance edit.
-        foreach (var id in new uint[] { 25, 95, 96, 629 })
+        try
         {
-            var row = _dataManager.GetExcelSheet<Lobby>().GetRowOrDefault(id);
-            if (row is { } entry && TitleBackgroundLoginConfirmationPrompt.Create(entry.Text) is { } prompt)
-                _loginWaitBackdrop.ConfirmationPrompts.Add(prompt);
+            _loginWaitBackdrop.LoadConfirmationPrompts(dialogId, prompts =>
+            {
+                // Game-owned localized login confirmations: normal, world visit, DC visit, appearance edit.
+                var sheet = _dataManager.GetExcelSheet<Lobby>();
+                foreach (var id in new uint[] { 25, 95, 96, 629 })
+                {
+                    if (sheet.GetRowOrDefault(id) is { } row
+                        && TitleBackgroundLoginConfirmationPrompt.Create(row.Text) is { } prompt)
+                        prompts.Add(prompt);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, "login-confirmation-prompts");
         }
     }
 
-    private void RegisterLoginWaitBackdrop()
+    private bool RegisterLoginWaitBackdrop()
     {
-        _backdropRegistered = true;
-        _backdropAddonLifecycle.RegisterListener(AddonEvent.PreDraw, "Filter", OnLoginWaitBackdropDraw);
-        _backdropAddonLifecycle.RegisterListener(AddonEvent.PreHide, OnLoginWaitDialogClosed);
-        _backdropAddonLifecycle.RegisterListener(AddonEvent.PreClose, OnLoginWaitDialogClosed);
-        _backdropAddonLifecycle.RegisterListener(AddonEvent.PreFinalize, OnLoginWaitDialogClosed);
-        _charaSelectService.SetLoginWaitDialogObserver(OnLoginWaitDialogOpened);
+        RegisterBackdropListener(AddonEvent.PreDraw, "Filter", OnLoginWaitBackdropDraw);
+        RegisterBackdropListener(AddonEvent.PreHide, null, OnLoginWaitDialogClosed);
+        RegisterBackdropListener(AddonEvent.PreClose, null, OnLoginWaitDialogClosed);
+        RegisterBackdropListener(AddonEvent.PreFinalize, null, OnLoginWaitDialogClosed);
+        _queueObserverRegistered = true;
+        return _charaSelectService.SetLoginWaitDialogObserver(OnLoginWaitDialogOpened);
+    }
+
+    private void RegisterBackdropListener(AddonEvent evt, string? addon, IAddonLifecycle.AddonEventDelegate listener)
+    {
+        if (_backdropListeners.Contains(evt))
+            return;
+
+        if (addon == null)
+            _backdropAddonLifecycle.RegisterListener(evt, listener);
+        else
+            _backdropAddonLifecycle.RegisterListener(evt, addon, listener);
+        _backdropListeners.Add(evt);
     }
 
     private void DisposeLoginWaitBackdrop()
     {
-        _rejectedConfirmationDialogAddonId = 0;
-        if (!_backdropRegistered)
+        if (_queueObserverRegistered)
+        {
+            _queueObserverRegistered = !_charaSelectService.SetLoginWaitDialogObserver(null);
+        }
+        UnregisterBackdropListener(AddonEvent.PreDraw, "Filter", OnLoginWaitBackdropDraw);
+        UnregisterBackdropListener(AddonEvent.PreHide, null, OnLoginWaitDialogClosed);
+        UnregisterBackdropListener(AddonEvent.PreClose, null, OnLoginWaitDialogClosed);
+        UnregisterBackdropListener(AddonEvent.PreFinalize, null, OnLoginWaitDialogClosed);
+    }
+
+    private void UnregisterBackdropListener(AddonEvent evt, string? addon, IAddonLifecycle.AddonEventDelegate listener)
+    {
+        if (!_backdropListeners.Contains(evt))
             return;
 
-        _backdropRegistered = false;
-        _charaSelectService.SetLoginWaitDialogObserver(null);
-        _backdropAddonLifecycle.UnregisterListener(OnLoginWaitBackdropDraw, OnLoginWaitDialogClosed);
+        try
+        {
+            if (addon == null)
+                _backdropAddonLifecycle.UnregisterListener(evt, listener);
+            else
+                _backdropAddonLifecycle.UnregisterListener(evt, addon, listener);
+            _backdropListeners.Remove(evt);
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, "backdrop-listener-unregister");
+        }
     }
 
     private bool CanRemoveLoginWaitBackdrop()
@@ -54,42 +97,24 @@ public sealed unsafe partial class TitleScreenBackgroundService
 
     private void OnLoginWaitDialogOpened(uint addonId)
     {
-        _loginWaitBackdrop.ObserveDialog(CanRemoveLoginWaitBackdrop() ? addonId : 0);
+        if (_scene.HasValue && IsPreLogin())
+            _loginWaitBackdrop.ObserveDialog(addonId);
     }
 
     private void OnLoginWaitDialogClosed(AddonEvent _, AddonArgs args)
     {
-        if (!IsPreLogin())
-        {
-            _loginWaitBackdrop.Reset();
-            _rejectedConfirmationDialogAddonId = 0;
-            return;
-        }
-        if (args.Addon.IsNull)
-            return;
-        var addon = (AtkUnitBase*)args.Addon.Address;
-        if (addon->Id == _rejectedConfirmationDialogAddonId)
-            _rejectedConfirmationDialogAddonId = 0;
-        if (_loginWaitBackdrop.DialogAddonId != 0)
-            _loginWaitBackdrop.ForgetDialog(addon->Id);
+        if (_scene.HasValue && !args.Addon.IsNull)
+            _loginWaitBackdrop.ForgetDialog(((AtkUnitBase*)args.Addon.Address)->Id);
     }
 
     private void OnLoginWaitBackdropDraw(AddonEvent _, AddonArgs args)
     {
         if (!CanRemoveLoginWaitBackdrop())
-        {
-            _loginWaitBackdrop.Reset();
-            _rejectedConfirmationDialogAddonId = 0;
             return;
-        }
 
         var agent = AgentLobby.Instance();
         if (agent == null || agent->IsLoggedIn || agent->DialogAddonId is 0 or > ushort.MaxValue)
-        {
-            _loginWaitBackdrop.Reset();
-            _rejectedConfirmationDialogAddonId = 0;
             return;
-        }
 
         var stage = AtkStage.Instance();
         if (stage == null || stage->RaptureAtkUnitManager == null || args.Addon.IsNull)
@@ -99,19 +124,8 @@ public sealed unsafe partial class TitleScreenBackgroundService
         if (filter != manager->AddonFilter)
             return;
         var dialog = manager->GetAddonById((ushort)agent->DialogAddonId);
-        if (agent->DialogAddonId != _loginWaitBackdrop.DialogAddonId)
-        {
-            if (agent->DialogAddonId == _rejectedConfirmationDialogAddonId)
-                return;
-            _loginWaitBackdrop.Reset();
-            if (!TryObserveLoginConfirmation(dialog))
-            {
-                if (dialog != null && dialog->IsVisible)
-                    _rejectedConfirmationDialogAddonId = agent->DialogAddonId;
-                return;
-            }
-            _rejectedConfirmationDialogAddonId = 0;
-        }
+        if (!_loginWaitBackdrop.IsObservedQueue(agent->DialogAddonId) && !TryObserveLoginConfirmation(dialog))
+            return;
         var suppress = _loginWaitBackdrop.CanSuppress(agent->DialogAddonId,
             dialog != null && dialog->IsVisible, stage->Filter.NumActiveFilters,
             stage->Filter.NumActiveSystemFilters, filter->RequestingAddonIds);
@@ -133,7 +147,10 @@ public sealed unsafe partial class TitleScreenBackgroundService
         if (textNode == null)
             return false;
         var text = textNode->NodeText.AsSpan();
-        return text.Length <= 4096 && _loginWaitBackdrop.TryObserveConfirmation(
+        if (text.Length is 0 or > 4096)
+            return false;
+        LoadLoginConfirmationPrompts(dialog->Id);
+        return _loginWaitBackdrop.ConfirmationPrompts.Count > 0 && _loginWaitBackdrop.TryObserveConfirmation(
             dialog->Id, dialog->NameString, new ReadOnlySeString(text.ToArray()).ToString());
     }
 }

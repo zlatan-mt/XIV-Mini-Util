@@ -20,12 +20,14 @@ public sealed partial class Configuration : IPluginConfiguration
     private IDalamudPluginInterface? _pluginInterface;
 
     public void Initialize(IDalamudPluginInterface pluginInterface)
+        => Initialize(pluginInterface, recoveredTitleBackground: false);
+
+    internal void Initialize(IDalamudPluginInterface pluginInterface, bool recoveredTitleBackground)
     {
+        EnsureSupportedVersion();
         _pluginInterface = pluginInterface;
 
-        // JSONデシリアライズ後、リストが空の場合のみデフォルト値を設定
-        // (Newtonsoft.Jsonは既存リストに追加するため、初期化子での設定は避ける)
-        if (NormalizeAndMigrate())
+        if (NormalizeAndMigrate() || recoveredTitleBackground)
         {
             Save();
         }
@@ -34,7 +36,8 @@ public sealed partial class Configuration : IPluginConfiguration
     public void Save()
     {
         // 設定変更時は即時保存する
-        _pluginInterface?.SavePluginConfig(this);
+        if (Version <= CurrentVersion)
+            _pluginInterface?.SavePluginConfig(this);
     }
 
     public string ExportToBase64()
@@ -75,6 +78,12 @@ public sealed partial class Configuration : IPluginConfiguration
                 return false;
             }
 
+            if (envelope.Config.Version > CurrentVersion)
+            {
+                errorMessage = $"この設定は新しいバージョンのプラグインで作成されています。(取得: {envelope.Config.Version})";
+                return false;
+            }
+
             imported = envelope.Config;
             imported.NormalizeAndMigrate();
             return true;
@@ -98,6 +107,8 @@ public sealed partial class Configuration : IPluginConfiguration
 
     public void ApplyFrom(Configuration source)
     {
+        EnsureSupportedVersion();
+        source.EnsureSupportedVersion();
         // 外部入力の設定値はここで安全な範囲に収める
         Version = CurrentVersion;
         ApplyCoreFeatureSettingsFrom(source);
@@ -108,11 +119,18 @@ public sealed partial class Configuration : IPluginConfiguration
         NormalizeAndMigrate();
     }
 
-    private bool NormalizeAndMigrate()
+    internal void EnsureSupportedVersion()
+    {
+        if (Version > CurrentVersion)
+            throw new NotSupportedException($"Configuration version {Version} requires a newer XIV Mini Util.");
+    }
+
+    internal bool NormalizeAndMigrate()
     {
         var changed = false;
 
-        if (Version != CurrentVersion)
+        EnsureSupportedVersion();
+        if (Version < CurrentVersion)
         {
             Version = CurrentVersion;
             changed = true;

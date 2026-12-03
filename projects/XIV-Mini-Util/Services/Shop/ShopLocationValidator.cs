@@ -10,7 +10,7 @@ internal static class ShopLocationValidator
 {
     public static bool IsValid(NpcShopInfo npcInfo)
     {
-        if (npcInfo.TerritoryTypeId == 0)
+        if (npcInfo.TerritoryTypeId == 0 || npcInfo.MapId == 0)
         {
             return false;
         }

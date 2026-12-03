@@ -7,28 +7,26 @@ using System.Collections.Generic;
 
 namespace XivMiniUtil.Services.Shop;
 
-internal sealed class SpecialShopEntryExtractor
+internal sealed class SpecialShopEntryExtractor(SpecialShopCostNoteBuilder costNoteBuilder)
 {
-    private readonly SpecialShopCostNoteBuilder _costNoteBuilder;
-
-    public SpecialShopEntryExtractor(SpecialShopCostNoteBuilder costNoteBuilder)
+    public IEnumerable<SpecialShopItemEntry> Extract(SpecialShop shop, SpecialShop.ItemStruct entry)
     {
-        _costNoteBuilder = costNoteBuilder;
-    }
+        if (!entry.ReceiveItems.Any(receive => receive.Item.RowId != 0 && receive.ReceiveCount > 0))
+            yield break;
 
-    public IEnumerable<SpecialShopItemEntry> Extract(SpecialShop.ItemStruct entry)
-    {
-        var costNote = _costNoteBuilder.BuildCostNote(entry);
-        foreach (var itemId in ShopDataExtractors.GetReceiveItems(entry))
+        var costNote = costNoteBuilder.BuildCostNote(shop, entry);
+        var transaction = $"{entry.Quest.RowId}:{entry.AchievementUnlock.RowId}:{entry.PatchNumber}|"
+            + string.Join(",", entry.ItemCosts.Select(cost =>
+                $"{cost.ItemCost.RowId}:{cost.CurrencyCost}:{cost.CollectabilityCost}:{cost.CostType}"))
+            + "|" + string.Join(",", entry.ReceiveItems.Select(receive =>
+                $"{receive.Item.RowId}:{receive.ReceiveCount}:{receive.ReceiveHq}"));
+
+        foreach (var receive in entry.ReceiveItems)
         {
-            if (itemId == 0)
-            {
-                continue;
-            }
-
-            yield return new SpecialShopItemEntry(itemId, costNote);
+            if (receive.Item.RowId != 0 && receive.ReceiveCount > 0)
+                yield return new SpecialShopItemEntry(receive.Item.RowId, costNote, receive.ReceiveCount, receive.ReceiveHq, transaction);
         }
     }
 }
 
-internal readonly record struct SpecialShopItemEntry(uint ItemId, string CostNote);
+internal readonly record struct SpecialShopItemEntry(uint ItemId, string CostNote, uint ReceiveCount, bool ReceiveHq, string Transaction);

@@ -13,18 +13,7 @@ internal static class ShopItemIdentity
 
     public static uint Normalize(ulong itemId)
     {
-        if (itemId == 0)
-        {
-            return 0;
-        }
-
-        var normalized = itemId % VariantOffset;
-        if (normalized != 0)
-        {
-            return (uint)normalized;
-        }
-
-        return itemId <= uint.MaxValue ? (uint)itemId : 0;
+        return itemId < HighQualityItemIdOffset + VariantOffset ? (uint)(itemId % VariantOffset) : 0;
     }
 
     public static UniversalisItemQuality GetQuality(ulong itemId)

@@ -63,18 +63,19 @@ public sealed class ContextMenuService : IDisposable
         var isReady = _shopDataCache.IsInitialized;
         var hasData = _shopDataCache.HasShopData(itemId);
         var isMarketable = IsMarketableItem(itemId);
-        var label = BuildMenuLabel(isReady, hasData);
+        var hasSale = hasData || _shopDataCache.HasNpcSale(itemId);
+        var label = BuildMenuLabel(isReady, hasData, hasSale);
 
         // MenuItemはNameとOnClickedを明示的に設定する
         // PrefixCharを設定して警告を回避（大文字でボックスレターアイコンになる）
         var menuItem = new MenuItem
         {
             Name = new SeStringBuilder().AddText(label).Build(),
-            OnClicked = _ => { if (isReady && hasData) _shopSearchService.Search(itemId); },
+            OnClicked = _ => { if (isReady && hasSale) _shopSearchService.Search(itemId); },
+            IsEnabled = isReady && hasSale,
             PrefixChar = 'M', // M for Mini-Util
         };
 
-        SetMenuItemEnabled(menuItem, isReady && hasData);
         args.AddMenuItem(menuItem);
 
         var universalisMenuItem = new MenuItem
@@ -85,9 +86,9 @@ public sealed class ContextMenuService : IDisposable
                 if (isMarketable) _universalisMarketService.CheckLowestPrice(itemId, itemContext.Quality);
             },
             PrefixChar = 'U',
+            IsEnabled = isMarketable,
         };
 
-        SetMenuItemEnabled(universalisMenuItem, isMarketable);
         args.AddMenuItem(universalisMenuItem);
     }
 
@@ -105,74 +106,16 @@ public sealed class ContextMenuService : IDisposable
             return itemContext.ItemId != 0;
         }
 
-        // Agent経由でItemIdを取得（チャットログ、レシピノートなど）
+        if (target is MenuTargetDefault { TargetContentId: not 0 } or MenuTargetDefault { TargetObject: not null }
+            || string.IsNullOrEmpty(addonName))
+        {
+            itemContext = default;
+            return false;
+        }
+
         var agentItemId = GetRawItemIdFromAgent(addonName);
-        if (agentItemId != 0)
-        {
-            itemContext = CreateItemContext(agentItemId);
-            return true;
-        }
-
-        // フォールバック: HoveredItemから取得
-        var hoveredItem = _gameGui.HoveredItem;
-        if (hoveredItem > 0)
-        {
-            var hoveredItemContext = CreateItemContext(hoveredItem);
-            if (hoveredItemContext.ItemId != 0)
-            {
-                itemContext = hoveredItemContext;
-                return true;
-            }
-        }
-
-        // チャットリンク等の一般的なコンテキストメニュー
-        if (target is MenuTargetDefault defaultTarget)
-        {
-            // TargetItemIdから直接取得
-            if (TryGetProperty(defaultTarget, "TargetItemId", out var targetItemId) && targetItemId is uint chatItemId && chatItemId != 0)
-            {
-                itemContext = CreateItemContext(chatItemId);
-                return true;
-            }
-
-            // ContentIdOrItemIdから取得（アイテムリンクの場合）
-            if (TryGetProperty(defaultTarget, "ContentIdOrItemId", out var contentId) && contentId is ulong contentIdVal && contentIdVal != 0)
-            {
-                // アイテムIDは下位32ビット
-                var extractedId = (uint)(contentIdVal & 0xFFFFFFFF);
-                var extractedContext = CreateItemContext(extractedId);
-                if (extractedContext.ItemId != 0 && extractedContext.ItemId < ShopItemIdentity.VariantOffset)
-                {
-                    itemContext = extractedContext;
-                    return true;
-                }
-            }
-        }
-
-        if (TryGetProperty(target, "ItemId", out var rawItemId) && rawItemId is uint directItemId)
-        {
-            itemContext = CreateItemContext(directItemId);
-            return itemContext.ItemId != 0;
-        }
-
-        if (TryGetProperty(target, "ItemID", out var rawItemIdAlt) && rawItemIdAlt is uint directItemIdAlt)
-        {
-            itemContext = CreateItemContext(directItemIdAlt);
-            return itemContext.ItemId != 0;
-        }
-
-        if (TryGetProperty(target, "TargetItem", out var targetItem))
-        {
-            var reflectedItemId = TryGetRowId(targetItem);
-            if (reflectedItemId is { } candidate && candidate != 0)
-            {
-                itemContext = CreateItemContext(candidate);
-                return true;
-            }
-        }
-
-        itemContext = default;
-        return false;
+        itemContext = CreateItemContext(agentItemId != 0 ? agentItemId : _gameGui.HoveredItem);
+        return itemContext.ItemId != 0;
     }
 
     private unsafe uint GetRawItemIdFromAgent(string addonName)
@@ -217,7 +160,7 @@ public sealed class ContextMenuService : IDisposable
         }
     }
 
-    private static string BuildMenuLabel(bool isReady, bool hasData)
+    private static string BuildMenuLabel(bool isReady, bool hasData, bool hasSale)
     {
         if (!isReady)
         {
@@ -226,7 +169,7 @@ public sealed class ContextMenuService : IDisposable
 
         if (!hasData)
         {
-            return $"{SearchLabel} (販売なし)";
+            return hasSale ? $"{SearchLabel} (位置不明)" : $"{SearchLabel} (販売なし)";
         }
 
         return SearchLabel;
@@ -269,75 +212,6 @@ public sealed class ContextMenuService : IDisposable
     private static ItemContext CreateItemContext(ulong rawItemId)
     {
         return new ItemContext(NormalizeItemId(rawItemId), GetItemQuality(rawItemId));
-    }
-
-    private static void SetMenuItemEnabled(MenuItem menuItem, bool enabled)
-    {
-        // Dalamudバージョン差異に備えて反射で有効・無効を設定する
-        var candidates = new[] { "IsEnabled", "Enabled", "IsDisabled", "Disabled" };
-        foreach (var name in candidates)
-        {
-            var property = menuItem.GetType().GetProperty(name);
-            if (property == null || !property.CanWrite)
-            {
-                continue;
-            }
-
-            if (property.PropertyType == typeof(bool))
-            {
-                var value = name.Contains("Disabled", StringComparison.OrdinalIgnoreCase) ? !enabled : enabled;
-                property.SetValue(menuItem, value);
-                return;
-            }
-        }
-    }
-
-    private static bool TryGetProperty(object target, string propertyName, out object? value)
-    {
-        value = null;
-        var property = target.GetType().GetProperty(propertyName);
-        if (property == null)
-        {
-            return false;
-        }
-
-        value = property.GetValue(target);
-        return true;
-    }
-
-    private static uint? TryGetRowId(object? value)
-    {
-        if (value == null)
-        {
-            return null;
-        }
-
-        if (value is uint directUint)
-        {
-            return directUint;
-        }
-
-        if (value is int directInt && directInt >= 0)
-        {
-            return (uint)directInt;
-        }
-
-        var rowIdProperty = value.GetType().GetProperty("ItemId");
-        if (rowIdProperty != null)
-        {
-            var rowIdValue = rowIdProperty.GetValue(value);
-            if (rowIdValue is uint rowIdUint)
-            {
-                return rowIdUint;
-            }
-
-            if (rowIdValue is int rowIdInt && rowIdInt >= 0)
-            {
-                return (uint)rowIdInt;
-            }
-        }
-
-        return null;
     }
 
     private readonly record struct ItemContext(uint ItemId, UniversalisItemQuality Quality);

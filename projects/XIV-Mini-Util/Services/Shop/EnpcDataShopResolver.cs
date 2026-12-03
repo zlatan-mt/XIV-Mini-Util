@@ -2,6 +2,7 @@
 // Description: ENpcDataからショップ参照を抽出する
 // Reason: ShopDataCacheからENpcData解析責務を分離するため
 // RELEVANT FILES: projects/XIV-Mini-Util/Services/ShopDataCache.cs
+using Lumina.Excel;
 using Lumina.Excel.Sheets;
 using System.Collections.Generic;
 
@@ -11,85 +12,52 @@ internal sealed class EnpcDataShopResolver
 {
     public IReadOnlyList<NpcShopReference> ResolveShopReferences(
         ENpcBase npcBase,
+        ExcelSheet<TopicSelect> topicSelectSheet,
         HashSet<uint> gilShopIds,
         HashSet<uint> specialShopIds,
         IReadOnlyDictionary<uint, string> gilShopNames)
     {
         var results = new List<NpcShopReference>();
-        var seenGil = new HashSet<uint>();
-        var seenSpecial = new HashSet<uint>();
+        var seen = new HashSet<uint>();
 
-        foreach (var dataValue in npcBase.ENpcData)
+        bool AddShop(uint id)
         {
-            var rawValue = GetRawDataValue(dataValue);
-            if (rawValue == 0)
+            if (gilShopIds.Contains(id))
             {
-                continue;
+                if (seen.Add(id))
+                    results.Add(new NpcShopReference(id, ShopNameFormatter.GetGilShopName(id, gilShopNames), true));
+                return true;
             }
 
-            if (gilShopIds.Contains(rawValue))
+            if (specialShopIds.Contains(id))
             {
-                if (seenGil.Add(rawValue))
-                {
-                    results.Add(new NpcShopReference(rawValue, ShopNameFormatter.GetGilShopName(rawValue, gilShopNames), true));
-                }
-                continue;
+                if (seen.Add(id))
+                    results.Add(new NpcShopReference(id, ShopNameFormatter.GetSpecialShopName(id), false));
+                return true;
             }
 
-            if (specialShopIds.Contains(rawValue))
-            {
-                if (seenSpecial.Add(rawValue))
-                {
-                    results.Add(new NpcShopReference(rawValue, ShopNameFormatter.GetSpecialShopName(rawValue), false));
-                }
-                continue;
-            }
+            return false;
+        }
 
-            var lowerId = rawValue & 0xFFFF;
-            if (lowerId != 0 && gilShopIds.Contains(lowerId))
+        foreach (var entry in npcBase.ENpcData)
+        {
+            if (entry.RowId == 0 || AddShop(entry.RowId))
+                continue;
+
+            if (topicSelectSheet.GetRowOrDefault(entry.RowId) is { } topic)
             {
-                if (seenGil.Add(lowerId))
-                {
-                    results.Add(new NpcShopReference(lowerId, ShopNameFormatter.GetGilShopName(lowerId, gilShopNames), true));
-                }
+                foreach (var shop in topic.Shop)
+                    AddShop(shop.RowId);
+            }
+            else
+            {
+                var lowerId = entry.RowId & 0xFFFF;
+                if (gilShopIds.Contains(lowerId))
+                    AddShop(lowerId);
             }
         }
 
         return results;
-    }
-
-    private static uint GetRawDataValue(object dataValue)
-    {
-        // ENpcData要素から生の値を取得
-        // RowRef<T>型の場合はRowIdプロパティから取得
-        if (dataValue is uint directValue)
-        {
-            return directValue;
-        }
-
-        // RowIdプロパティを探す
-        var rowIdProp = dataValue.GetType().GetProperty("RowId");
-        if (rowIdProp != null)
-        {
-            var rowIdValue = rowIdProp.GetValue(dataValue);
-            if (rowIdValue is uint rowId)
-            {
-                return rowId;
-            }
-        }
-
-        // Idプロパティを探す（別名の可能性）
-        var idProp = dataValue.GetType().GetProperty("Id");
-        if (idProp != null)
-        {
-            var idValue = idProp.GetValue(dataValue);
-            if (idValue is uint id)
-            {
-                return id;
-            }
-        }
-
-        return 0;
     }
 }
 

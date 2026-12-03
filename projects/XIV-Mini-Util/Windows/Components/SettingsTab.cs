@@ -3,6 +3,7 @@
 // Reason: MainWindowから設定UIを分離するため
 using System.Numerics;
 using ImGui = Dalamud.Bindings.ImGui.ImGui;
+using ImGuiKey = Dalamud.Bindings.ImGui.ImGuiKey;
 using ImGuiTableColumnFlags = Dalamud.Bindings.ImGui.ImGuiTableColumnFlags;
 using ImGuiTableFlags = Dalamud.Bindings.ImGui.ImGuiTableFlags;
 using ImGuiWindowFlags = Dalamud.Bindings.ImGui.ImGuiWindowFlags;
@@ -41,6 +42,7 @@ public sealed partial class SettingsTab : ITabComponent
     private Configuration? _pendingImportConfig;
     private string? _configIoMessage;
     private string? _devDiagnosticsMessage;
+    private Task<string>? _devDiagnosticsWrite;
     private Vector4 _configIoMessageColor = new(0.9f, 0.9f, 0.9f, 1f);
 
     // Submarine Settings State
@@ -98,7 +100,7 @@ public sealed partial class SettingsTab : ITabComponent
     {
         var categories = new[]
         {
-            _configuration.DesynthFeatureEnabled ? "分解" : "分解（無効中）",
+            "マテリア・分解",
             "ショップ検索",
             "シャキ通知",
             "ログイン背景",
@@ -176,7 +178,12 @@ public sealed partial class SettingsTab : ITabComponent
             _importBase64 = ImGui.GetClipboardText() ?? string.Empty;
         }
 
-        ImGui.InputTextMultiline("##ImportBase64", ref _importBase64, 4096, new Vector2(-1, 80));
+        var io = ImGui.GetIO();
+        var pastePressed = io.KeyCtrl && ImGui.IsKeyPressed(ImGuiKey.V)
+            || io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Insert);
+        var pasteText = pastePressed ? ImGui.GetClipboardText() : null;
+        ImGui.InputTextMultiline("##ImportBase64", ref _importBase64,
+            GetBackupInputCapacity(_importBase64, pasteText), new Vector2(-1, 80));
 
         if (ImGui.Button("インポート"))
         {
@@ -198,6 +205,10 @@ public sealed partial class SettingsTab : ITabComponent
             ImGui.TextColored(_configIoMessageColor, _configIoMessage);
         }
     }
+
+    internal static int GetBackupInputCapacity(string text, string? pasteText = null) =>
+        Math.Max(65_536, System.Text.Encoding.UTF8.GetByteCount(text)
+            + System.Text.Encoding.UTF8.GetByteCount(pasteText ?? string.Empty) + 1);
 
     private void DrawDevDiagnosticsSection()
     {
@@ -226,15 +237,34 @@ public sealed partial class SettingsTab : ITabComponent
             return;
         }
 
+        if (_devDiagnosticsWrite is { IsCompletedSuccessfully: true } finished)
+        {
+            _devDiagnosticsMessage = finished.Result;
+            _devDiagnosticsWrite = null;
+        }
+
         ImGui.TextUnformatted($"記録件数: {_devDiagnostics.EventCount} 件");
+        ImGui.BeginDisabled(_devDiagnosticsWrite != null);
         if (ImGui.Button("診断ログを保存＆コピー"))
         {
             try
             {
-                var snapshot = _devDiagnostics.SaveSnapshot(_configDirectory, MainWindow.BuildInfo,
-                    _titleScreenBackgroundService.GetDevState().Concat(_charaSelectService.GetDevState()), out _);
+                var snapshot = _devDiagnostics.BuildSnapshotText(MainWindow.BuildInfo,
+                    _titleScreenBackgroundService.GetDevState().Concat(_charaSelectService.GetDevState()));
                 ImGui.SetClipboardText(snapshot);
-                _devDiagnosticsMessage = "dev-diagnostics-latest.txt に保存し、コピーしました。";
+                _devDiagnosticsMessage = "コピーしました。ファイルに保存中です。";
+                _devDiagnosticsWrite = Task.Run(() =>
+                {
+                    try
+                    {
+                        _devDiagnostics.SaveSnapshot(_configDirectory, snapshot);
+                        return "dev-diagnostics-latest.txt に保存し、コピーしました。";
+                    }
+                    catch (Exception)
+                    {
+                        return "コピーしました。診断ログのファイル保存に失敗しました。";
+                    }
+                });
             }
             catch (Exception)
             {
@@ -242,6 +272,7 @@ public sealed partial class SettingsTab : ITabComponent
             }
         }
 
+        ImGui.EndDisabled();
         ImGui.SameLine();
         if (ImGui.Button("クリア"))
         {

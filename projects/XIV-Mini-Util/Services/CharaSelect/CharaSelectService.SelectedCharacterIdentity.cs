@@ -15,7 +15,20 @@ public sealed unsafe partial class CharaSelectService
 
     // 選択 identity または実 actor instance が変わったときに発火する。
     // native write は購読側の Framework tick で canonical context を再解決してから行う。
-    internal event Action? SelectedCharacterChanged;
+    private Action? _selectedCharacterChanged;
+    internal event Action? SelectedCharacterChanged
+    {
+        add
+        {
+            _selectedCharacterChanged += value;
+            SyncHookState();
+        }
+        remove
+        {
+            _selectedCharacterChanged -= value;
+            SyncHookState();
+        }
+    }
 
     // canonical resolver。false / context.Valid == false なら capture/write は fail-closed。
     // CharacterAddress は呼び出し frame 内だけで使い、runtime state に保存しない。
@@ -41,8 +54,7 @@ public sealed unsafe partial class CharaSelectService
             var current = CharaSelectCharacterList.GetCurrentCharacter();
             var currentAvailable = current != null;
 
-            var selectedRawIndex = unchecked((byte)agent->DisplayedCharacterIndex);
-            var normalizedIndex = CharaSelectSelectedCharacterIdentityLogic.NormalizeSelectedIndex(selectedRawIndex);
+            var normalizedIndex = NormalizeDisplayIndex(agent->DisplayedCharacterIndex);
             var entryAvailable = TryGetEntryContentId(agent, normalizedIndex, out var entryContentId);
 
             var selectedContentId = agent->SelectedCharacterContentId;
@@ -312,10 +324,9 @@ public sealed unsafe partial class CharaSelectService
     }
 
     // detour / poll から呼ぶ。pointer change は detour 内の pre/post 比較だけを受け取り、保存しない。
-    private void NotifySelectedCharacterObserved(sbyte index, bool actorRecreated = false)
+    private void NotifySelectedCharacterObserved(bool actorRecreated = false)
     {
-        _ = index;
-        if (_clientState.IsLoggedIn || SelectedCharacterChanged == null)
+        if (_clientState.IsLoggedIn || _selectedCharacterChanged == null)
         {
             return;
         }
@@ -333,7 +344,7 @@ public sealed unsafe partial class CharaSelectService
             }
 
             _lastNotifiedSelectedActorKey = context.IdentityKey;
-            SelectedCharacterChanged?.Invoke();
+            _selectedCharacterChanged?.Invoke();
         }
         catch (Exception ex)
         {

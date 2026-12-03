@@ -8,6 +8,7 @@ using FFXIVClientStructs.FFXIV.Client.Game;
 using Lumina.Excel.Sheets;
 using XivMiniUtil;
 using XivMiniUtil.Models.Common;
+using XivMiniUtil.Models.Desynth;
 
 namespace XivMiniUtil.Services.Common;
 
@@ -42,6 +43,8 @@ public sealed class InventoryService
         InventoryType.EquippedItems,
     ];
 
+    private static readonly InventoryType[] AllContainers = [..InventoryContainers, ..ArmoryContainers, ..EquippedContainers];
+
     private readonly IClientState _clientState;
     private readonly IDataManager _dataManager;
     private readonly IPluginLog _pluginLog;
@@ -62,7 +65,7 @@ public sealed class InventoryService
             return Array.Empty<InventoryItemInfo>();
         }
 
-        return GetItems(InventoryContainers.Concat(ArmoryContainers).Concat(EquippedContainers))
+        return GetItems(AllContainers)
             .Where(item => item.Spiritbond >= 10000 && item.CanExtractMateria);
     }
 
@@ -73,7 +76,7 @@ public sealed class InventoryService
             return MateriaScanSnapshot.Empty;
         }
 
-        var items = GetItems(InventoryContainers.Concat(ArmoryContainers).Concat(EquippedContainers));
+        var items = GetItems(AllContainers);
         var spiritbondReady = 0;
         var slotReady = 0;
         var eligibleItems = new List<InventoryItemInfo>();
@@ -162,7 +165,7 @@ public sealed class InventoryService
         }
 
         var maxLevel = 0;
-        foreach (var item in GetItems(InventoryContainers.Concat(ArmoryContainers).Concat(EquippedContainers)))
+        foreach (var item in GetItems(AllContainers))
         {
             if (item.ItemLevel > maxLevel)
             {
@@ -173,27 +176,76 @@ public sealed class InventoryService
         return maxLevel;
     }
 
-    private unsafe List<InventoryItemInfo> GetItems(IEnumerable<InventoryType> containerTypes)
+    internal InventoryPreviewSnapshot ScanPreview(DesynthPreviewRequest request, bool materia, bool desynth)
+    {
+        if (!IsPlayerLoggedIn || (!materia && !desynth))
+        {
+            return InventoryPreviewSnapshot.Empty with { IsLoggedIn = IsPlayerLoggedIn, Request = request };
+        }
+
+        var extractable = new List<InventoryItemInfo>();
+        var desynthable = new List<InventoryItemInfo>();
+        var extractableQuantity = 0;
+        var desynthableQuantity = 0;
+        var maxItemLevel = 0;
+        var validDesynthMode = Enum.IsDefined(request.TargetMode);
+        ScanItems(AllContainers, item =>
+        {
+            if (materia && item.CanExtractMateria && item.Spiritbond >= 10_000)
+            {
+                extractable.Add(item);
+                extractableQuantity += item.Quantity;
+            }
+
+            if (desynth)
+            {
+                maxItemLevel = Math.Max(maxItemLevel, item.ItemLevel);
+                if (validDesynthMode && InventoryContainers.Contains(item.Container)
+                    && item.CanDesynth && item.ItemLevel >= request.MinLevel && item.ItemLevel <= request.MaxLevel)
+                {
+                    desynthable.Add(item);
+                    desynthableQuantity += item.Quantity;
+                }
+            }
+        });
+
+        var effectiveCount = request.TargetMode switch
+        {
+            DesynthTargetMode.Count => Math.Min(desynthableQuantity, request.NormalizedTargetCount),
+            DesynthTargetMode.All => desynthableQuantity,
+            _ => 0,
+        };
+        return new InventoryPreviewSnapshot(DateTime.UtcNow, true, extractable, extractable.Count,
+            extractableQuantity, desynthable, desynthable.Count, desynthableQuantity, effectiveCount, maxItemLevel, request);
+    }
+
+    private List<InventoryItemInfo> GetItems(IEnumerable<InventoryType> containerTypes)
     {
         var results = new List<InventoryItemInfo>();
+        ScanItems(containerTypes, results.Add);
+        return results;
+    }
+
+    private unsafe void ScanItems(IEnumerable<InventoryType> containerTypes, Action<InventoryItemInfo> visit)
+    {
         var manager = InventoryManager.Instance();
         if (manager == null)
         {
             _pluginLog.Error("InventoryManagerが取得できません。");
-            return results;
+            return;
         }
 
         var itemSheet = _dataManager.GetExcelSheet<Item>();
         if (itemSheet == null)
         {
             _pluginLog.Error("Itemシートが取得できません。");
-            return results;
+            return;
         }
 
         foreach (var containerType in containerTypes)
         {
             var container = manager->GetInventoryContainer(containerType);
-            if (container == null)
+            if (container == null || !container->IsLoaded)
             {
                 continue;
             }
@@ -201,19 +253,17 @@ public sealed class InventoryService
             for (var slot = 0; slot < container->Size; slot++)
             {
                 var item = container->GetInventorySlot(slot);
-                if (item == null || item->ItemId == 0)
+                if (item == null || item->IsSymbolic || item->ItemId == 0)
                 {
                     continue;
                 }
 
                 if (TryCreateInventoryItemInfo(item, containerType, slot, itemSheet, out var info))
                 {
-                    results.Add(info);
+                    visit(info);
                 }
             }
         }
-
-        return results;
     }
 
     private unsafe bool TryCreateInventoryItemInfo(
@@ -223,7 +273,7 @@ public sealed class InventoryService
         out InventoryItemInfo itemInfo)
     {
         itemInfo = null!;
-        if (item == null || item->ItemId == 0)
+        if (item == null || item->IsSymbolic || item->ItemId == 0)
         {
             return false;
         }
@@ -246,32 +296,31 @@ public sealed class InventoryService
         out InventoryItemInfo itemInfo)
     {
         itemInfo = null!;
-        if (item == null || item->ItemId == 0)
+        if (item == null || item->IsSymbolic || item->ItemId == 0)
         {
             return false;
         }
 
-        var row = itemSheet.GetRow(item->ItemId);
-        if (row.RowId == 0)
+        if (itemSheet.GetRowOrDefault(item->ItemId) is not { RowId: not 0 } row)
         {
             return false;
         }
 
         var canDesynth = row.Desynth > 0;
         var itemLevel = (int)(row.LevelItem.ValueNullable?.RowId ?? 0);
-        var canExtractMateria = row.MateriaSlotCount > 0 && !item->IsCollectable();
+        var canExtractMateria = row.MateriaSlotCount > 0 && (item->Flags & InventoryItem.ItemFlags.Collectable) == 0;
         var name = row.Name.ToString();
 
         itemInfo = new InventoryItemInfo(
             item->ItemId,
             name,
             itemLevel,
-            item->GetSpiritbondOrCollectability(),
+            item->SpiritbondOrCollectability,
             item->Quantity,
             containerType,
             slot,
             canExtractMateria,
-            canDesynth) { Flags = item->Flags };
+            canDesynth) { Flags = item->Flags, Identity = InventoryItemIdentity.Capture(item) };
         return true;
     }
 }

@@ -39,11 +39,11 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
     private bool _hooksReady;
     private bool _reloadRequested;
     private bool _waitingForPreLogin;
+    private long _nextNativeSessionAttemptAt;
     private string _hookStatus = "停止";
-    private int _sceneGeneration;
+    private readonly TitleBackgroundLobbyTransition _transition = new();
     private TitleBackgroundScene? _scene;
-    private GameLobbyType _loadingMap = GameLobbyType.None;
-    private GameLobbyType _updateMap = GameLobbyType.None;
+    private (int Generation, bool PlacementConfirmed, string FruSuppression, bool BackdropSuppressed)? _lastSession;
 
     public TitleScreenBackgroundService(IGameInteropProvider gameInteropProvider, ISigScanner sigScanner,
         IAddonLifecycle addonLifecycle, IFramework framework, IClientState clientState, IDataManager dataManager,
@@ -61,11 +61,18 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
         _devDiagnostics = devDiagnostics;
 
         _backdropAddonLifecycle = addonLifecycle;
-        LoadLoginConfirmationPrompts();
-        _framework.Update += OnFrameworkUpdate;
-        _clientState.Login += OnLogin;
-        _clientState.Logout += OnLogout;
-        ReloadNativeIntegration();
+        try
+        {
+            _framework.Update += OnFrameworkUpdate;
+            _clientState.Login += OnLogin;
+            _clientState.Logout += OnLogout;
+            ReloadNativeIntegration();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     private bool IsPreLogin()
@@ -74,6 +81,22 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
             return false;
         var agent = AgentLobby.Instance();
         return agent != null && !agent->IsLoggedIn;
+    }
+
+    private TitleBackgroundLobbyPresence GetLobbyPresence()
+    {
+        if (_clientState.IsLoggedIn)
+            return TitleBackgroundLobbyPresence.LoggedIn;
+        var agent = AgentLobby.Instance();
+        return TitleBackgroundSessionLifecycle.GetPresence(false, agent != null, agent != null && agent->IsLoggedIn);
+    }
+
+    private GameLobbyType ResolveTargetMap()
+    {
+        var current = GameLobbyType.None;
+        if (!_transition.HasTarget)
+            TryReadCurrentLobbyMap(out current);
+        return _transition.Resolve(current);
     }
 
     private bool TryGetSelectedCandidate(out TitleBackgroundCharacterSelectOverrideCandidate candidate)
@@ -88,8 +111,7 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
     {
         if (!_hooksReady || !IsPreLogin() || !TryGetSelectedCandidate(out var candidate)
             || !TryResolveLayer(candidate, out _)
-            || (_loadingMap != GameLobbyType.CharaSelect && _updateMap != GameLobbyType.CharaSelect
-                && (!TryReadCurrentLobbyMap(out var map) || map != GameLobbyType.CharaSelect)))
+            || ResolveTargetMap() != GameLobbyType.CharaSelect)
             return 0;
 
         return (ushort)candidate.TerritoryId;
@@ -103,18 +125,12 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
             return;
         }
 
-        var previousCandidate = _configuration.TitleBackgroundCharacterSelectOverrideCandidateId;
         _configuration.TitleBackgroundOverrideEnabled = true;
         _configuration.TitleBackgroundCharacterSelectOverrideCandidateId = candidate.Id;
-        if (previousCandidate != candidate.Id
-            || _configuration.TitleBackgroundCharaSelectPlacementCandidateId != candidate.Id
-            || !candidate.ApprovedStaticAnchor.HasValue && !HasSavedPlacement(candidate))
-        {
-            ClearSavedPlacement();
-            _configuration.TitleBackgroundCharaSelectPlacementCandidateId = candidate.Id;
-        }
         _configuration.TitleBackgroundCharaSelectPlacementEnabled = candidate.ApprovedStaticAnchor.HasValue
             || HasSavedPlacement(candidate);
+        _configuration.TitleBackgroundCharaSelectActivePlacementCandidateId =
+            _configuration.TitleBackgroundCharaSelectPlacementEnabled ? candidate.Id : string.Empty;
         CaptureElpisLayout(candidate);
         _configuration.Save();
         ReloadNativeIntegration();
@@ -138,16 +154,6 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
         RecordDevEvent("background-off");
     }
 
-    private void ClearSavedPlacement()
-    {
-        _configuration.TitleBackgroundCharaSelectPlacementCandidateId = string.Empty;
-        _configuration.TitleBackgroundCharaSelectPlacementPositionCaptured = false;
-        _configuration.TitleBackgroundCharaSelectPlacementPositionX = 0;
-        _configuration.TitleBackgroundCharaSelectPlacementPositionY = 0;
-        _configuration.TitleBackgroundCharaSelectPlacementPositionZ = 0;
-        _configuration.TitleBackgroundCharaSelectPlacementRotation = 0;
-    }
-
     public string GetStatusText()
     {
         if (TryGetSelectedCandidate(out var candidate) && !TryResolveLayer(candidate, out _))
@@ -159,12 +165,18 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
     {
         yield return ("TitleBackground.Selected", TryGetSelectedCandidate(out var candidate) ? candidate.Id : "off");
         yield return ("TitleBackground.Hooks", _hookStatus);
-        yield return ("TitleBackground.Generation", (_scene?.Generation ?? 0).ToString());
+        var summary = _scene is { } scene ? SummarizeScene(scene) : _lastSession;
+        yield return ("TitleBackground.Generation", (summary?.Generation ?? 0).ToString());
         yield return ("TitleBackground.ViewSaved", _configuration.TitleBackgroundCharaSelectViewEnabled.ToString());
-        yield return ("TitleBackground.PlacementConfirmed", _placement.Confirmed.ToString());
-        yield return ("TitleBackground.FruSuppression", _charaSelectSceneObjectSuppression.StopReason ?? "pending");
-        yield return ("TitleBackground.LoginBackdropSuppressed", _loginWaitBackdrop.SuppressionObserved.ToString());
+        yield return ("TitleBackground.PlacementConfirmed", (summary?.PlacementConfirmed ?? false).ToString());
+        yield return ("TitleBackground.FruSuppression", summary?.FruSuppression ?? "pending");
+        yield return ("TitleBackground.LoginBackdropSuppressed", (summary?.BackdropSuppressed ?? false).ToString());
     }
+
+    private (int Generation, bool PlacementConfirmed, string FruSuppression, bool BackdropSuppressed)
+        SummarizeScene(TitleBackgroundScene scene)
+        => (scene.Generation, _placement.Confirmed, _charaSelectSceneObjectSuppression.StopReason ?? "pending",
+            _loginWaitBackdrop.SuppressionObserved);
 
     private void RecordDevEvent(string message)
     {
@@ -174,9 +186,16 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
 
     private void RecordError(Exception exception, string operation)
     {
-        _log.Warning(exception, "[XMU BG] Failed to run {Operation}.", operation);
-        if (_devDiagnostics.IsEnabled)
-            _devDiagnostics.Record("TitleBackground", $"{operation}: {exception.GetType().Name}");
+        try
+        {
+            _log.Warning(exception, "[XMU BG] Failed to run {Operation}.", operation);
+            if (_devDiagnostics.IsEnabled)
+                _devDiagnostics.Record("TitleBackground", $"{operation}: {exception.GetType().Name}");
+        }
+        catch (Exception)
+        {
+            // Reporting an error must not interrupt a detour or cleanup.
+        }
     }
 
     public void ReloadNativeIntegration()
@@ -200,11 +219,26 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
 
     private void StartNativeSession()
     {
-        _waitingForPreLogin = false;
-        if (!TryGetSelectedCandidate(out var candidate))
+        if (_hooksReady || !TryGetSelectedCandidate(out var candidate))
+        {
+            _waitingForPreLogin = false;
             return;
+        }
+
+        _waitingForPreLogin = true;
+        _nextNativeSessionAttemptAt = Environment.TickCount64 + 1000;
         try
         {
+            if (HasNativeHooks)
+            {
+                DisposeHooks();
+                if (HasNativeHooks)
+                {
+                    _hookStatus = "フックの解除待ち";
+                    return;
+                }
+            }
+
             if (!_dataManager.FileExists(TitleBackgroundPathHelper.BuildLvbPath(candidate.TerritoryPath)))
             {
                 _hookStatus = "背景データが見つかりません";
@@ -215,10 +249,12 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
             if (_hooksReady)
                 _charaSelectService.SetTitleBackgroundTerritoryResolver(ResolveCharacterTerritory);
             _reloadRequested = _hooksReady;
+            _waitingForPreLogin = !_hooksReady;
         }
         catch (Exception ex)
         {
             StopNativeSession();
+            _waitingForPreLogin = true;
             _hookStatus = "初期化失敗";
             RecordError(ex, "native-session-start");
         }
@@ -226,6 +262,7 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
 
     private void StopNativeSession()
     {
+        _hooksReady = false;
         _charaSelectService.SetTitleBackgroundTerritoryResolver(null);
         ResetScene();
         StopSceneHooks();
@@ -237,9 +274,10 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
 
     private void WaitForPreLogin()
     {
-        if (TryGetSelectedCandidate(out _))
+        if (TitleBackgroundSessionLifecycle.ShouldWait(TryGetSelectedCandidate(out _), _hooksReady))
         {
             _waitingForPreLogin = true;
+            _nextNativeSessionAttemptAt = 0;
             _hookStatus = "キャラ選択待ち";
         }
     }
@@ -255,7 +293,7 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
 
     private void OnLogout(int type, int code)
     {
-        if (!_disposed)
+        if (!_disposed && !_hooksReady)
             WaitForPreLogin();
     }
 
@@ -264,7 +302,8 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
         var preLogin = IsPreLogin();
         if (!preLogin || !_hooksReady || !TryReadCurrentLobbyMap(out var map)
             || map != GameLobbyType.CharaSelect || _scene is not { } active
-            || active.Generation != scene.Generation || !TryGetSelectedCandidate(out var selected)
+            || active.Generation != scene.Generation || !_transition.IsCurrent(scene.Generation)
+            || !TryGetSelectedCandidate(out var selected)
             || selected.Id != scene.Candidate.Id)
             return false;
 
@@ -277,22 +316,25 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
         if (_disposed || (!_hooksReady && !_waitingForPreLogin))
             return;
 
-        if (!IsPreLogin())
-        {
-            if (_hooksReady)
-                OnLogin();
-            return;
-        }
-
-        if (_waitingForPreLogin)
-            StartNativeSession();
-
-        _frameworkFrame++;
-        if (_scene is not { } scene || !CanWriteScene(scene))
-            return;
-
         try
         {
+            switch (TitleBackgroundSessionLifecycle.OnFrame(GetLobbyPresence(), _hooksReady, _waitingForPreLogin))
+            {
+                case TitleBackgroundSessionAction.Pause:
+                    return;
+                case TitleBackgroundSessionAction.Stop:
+                    OnLogin();
+                    return;
+                case TitleBackgroundSessionAction.Start:
+                    if (Environment.TickCount64 < _nextNativeSessionAttemptAt)
+                        return;
+                    StartNativeSession();
+                    break;
+            }
+
+            _frameworkFrame++;
+            if (_scene is not { } scene || !CanWriteScene(scene))
+                return;
             if (_configuration.TitleBackgroundEnvironmentNoonEnabled)
                 TitleBackgroundEnvironmentNoonWriter.TryApplyDayTimeSeconds(
                     TitleBackgroundEnvironmentTimePolicy.ResolveDayTimeSeconds(scene.Candidate.Id));
@@ -315,8 +357,11 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
         }
     }
 
-    private void ResetScene()
+    private void ResetScene(bool preserveTransition = false)
     {
+        _transition.Reset(preserveTransition);
+        if (_devDiagnostics.IsEnabled && _scene is { } scene)
+            _lastSession = SummarizeScene(scene);
         _charaSelectService.SelectedCharacterChanged -= OnCharaSelectSelectionChanged;
         _scene = null;
         _placement.Reset();
@@ -333,14 +378,35 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
         if (_disposed)
             return;
 
-        if (_scene.HasValue && IsPreLogin() && TryReadCurrentLobbyMap(out var map)
-            && map == GameLobbyType.CharaSelect)
-            WriteCurrentLobbyMapNone();
+        try
+        {
+            if (_scene.HasValue && IsPreLogin() && TryReadCurrentLobbyMap(out var map)
+                && map == GameLobbyType.CharaSelect)
+                WriteCurrentLobbyMapNone();
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, "dispose-map-reset");
+        }
+        finally
+        {
+            _disposed = true;
+            Unsubscribe(() => _framework.Update -= OnFrameworkUpdate, "dispose-framework-update");
+            Unsubscribe(() => _clientState.Login -= OnLogin, "dispose-login");
+            Unsubscribe(() => _clientState.Logout -= OnLogout, "dispose-logout");
+            StopNativeSession();
+        }
+    }
 
-        _disposed = true;
-        _framework.Update -= OnFrameworkUpdate;
-        _clientState.Login -= OnLogin;
-        _clientState.Logout -= OnLogout;
-        StopNativeSession();
+    private void Unsubscribe(Action unsubscribe, string operation)
+    {
+        try
+        {
+            unsubscribe();
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, operation);
+        }
     }
 }

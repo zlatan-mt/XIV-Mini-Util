@@ -18,51 +18,61 @@ public sealed class DutyReadyNotificationService : IDisposable
         Environment.GetFolderPath(Environment.SpecialFolder.Windows),
         "Media",
         "Alarm05.wav");
-    private static readonly TimeSpan PlayInterval = TimeSpan.FromSeconds(1);
 
     private readonly IFramework _framework;
     private readonly Configuration _configuration;
     private readonly AddonStateTracker _addonStateTracker;
-    private readonly IPluginLog _pluginLog;
+    private readonly DutyReadySoundPlayback _playback;
+    private readonly Func<bool> _isGameWindowInactive;
 
-    private bool _wasVisible;
+    private (string Name, int CloseVersion)? _visiblePopup;
     private bool _triggeredForCurrentVisible;
     private bool _mutedForCurrentVisible;
     private bool _isRinging;
-    private DateTime _ringingStartedAt;
-    private DateTime _lastPlayedAt;
-    private DateTime _nextWindowCheckAt;
+    private long _ringingStartedAt;
+    private long _lastPlayedAt;
+    private long _nextWindowCheckAt;
     private bool _gameWindowInactive;
     public DutyReadyNotificationService(
         IFramework framework,
         Configuration configuration,
         AddonStateTracker addonStateTracker,
         IPluginLog pluginLog)
+        : this(framework, configuration, addonStateTracker, new DutyReadySoundPlayback(pluginLog,
+            () => File.Exists(AlarmSoundPath) && PlaySound(AlarmSoundPath, IntPtr.Zero, SndFilename | SndAsync | SndNodefault),
+            () => MessageBeep(MbIconExclamation), () => PlaySound(null, IntPtr.Zero, 0)), IsGameWindowInactive)
+    {
+    }
+
+    internal DutyReadyNotificationService(IFramework framework, Configuration configuration,
+        AddonStateTracker addonStateTracker, DutyReadySoundPlayback playback, Func<bool> isGameWindowInactive)
     {
         _framework = framework;
         _configuration = configuration;
         _addonStateTracker = addonStateTracker;
-        _pluginLog = pluginLog;
+        _playback = playback;
+        _isGameWindowInactive = isGameWindowInactive;
 
         _framework.Update += OnFrameworkUpdate;
     }
 
     public void PlayTest()
     {
-        PlayOnceSafe();
+        _playback.Play();
     }
 
     public void StopNotification()
     {
         StopRinging();
-        StopCurrentSound();
-        _mutedForCurrentVisible = IsAnyDutyReadyConfirmVisible(DateTime.UtcNow);
+        _playback.Stop();
+        UpdatePopup(GetVisibleDutyReadyPopup());
+        _mutedForCurrentVisible = _visiblePopup.HasValue;
     }
 
     public void Dispose()
     {
         _framework.Update -= OnFrameworkUpdate;
-        StopRinging();
+        _playback.Stop();
     }
 
     private void OnFrameworkUpdate(IFramework _)
@@ -70,22 +80,18 @@ public sealed class DutyReadyNotificationService : IDisposable
         if (!_configuration.DutyReadySoundNotificationEnabled)
         {
             StopRinging();
-            _wasVisible = false;
             return;
         }
 
-        var now = DateTime.UtcNow;
-        var visible = IsAnyDutyReadyConfirmVisible(now);
-        if (visible && (!_wasVisible || now >= _nextWindowCheckAt))
+        var now = Environment.TickCount64;
+        var popup = GetVisibleDutyReadyPopup();
+        var changed = popup != _visiblePopup;
+        UpdatePopup(popup);
+        var visible = popup.HasValue;
+        if (visible && (changed || now >= _nextWindowCheckAt))
         {
-            _gameWindowInactive = IsGameWindowInactive();
-            _nextWindowCheckAt = now.AddMilliseconds(200);
-        }
-
-        if (visible && !_wasVisible)
-        {
-            _triggeredForCurrentVisible = false;
-            _mutedForCurrentVisible = false;
+            _gameWindowInactive = _isGameWindowInactive();
+            _nextWindowCheckAt = now + 200;
         }
 
         if (visible
@@ -99,51 +105,50 @@ public sealed class DutyReadyNotificationService : IDisposable
 
         if (_isRinging)
         {
-            var duration = TimeSpan.FromSeconds(Math.Clamp(_configuration.DutyReadySoundDurationSeconds, 3, 30));
+            var duration = Math.Clamp(_configuration.DutyReadySoundDurationSeconds, 3, 30) * 1000;
             var timedOut = now - _ringingStartedAt >= duration;
             if (!visible || timedOut || !_gameWindowInactive)
             {
                 StopRinging();
-                if (visible && !_gameWindowInactive && !timedOut)
-                {
-                    _triggeredForCurrentVisible = false;
-                }
             }
-            else if (now - _lastPlayedAt >= PlayInterval)
+            else if (now - _lastPlayedAt >= 1000)
             {
-                PlayOnceSafe();
+                _playback.Play();
                 _lastPlayedAt = now;
             }
         }
-
-        if (!visible)
-        {
-            _triggeredForCurrentVisible = false;
-            _mutedForCurrentVisible = false;
-        }
-
-        _wasVisible = visible;
     }
 
-    private bool IsAnyDutyReadyConfirmVisible(DateTime now)
+    private void UpdatePopup((string Name, int CloseVersion)? popup)
+    {
+        if (popup == _visiblePopup)
+            return;
+
+        StopRinging();
+        _visiblePopup = popup;
+        _triggeredForCurrentVisible = false;
+        _mutedForCurrentVisible = false;
+    }
+
+    private (string Name, int CloseVersion)? GetVisibleDutyReadyPopup()
     {
         foreach (var addonName in GameUiConstants.DutyReadyConfirmAddonNames)
         {
-            if (_addonStateTracker.GetSnapshot(addonName, now).Visible)
+            if (_addonStateTracker.GetSnapshot(addonName).Visible)
             {
-                return true;
+                return (addonName, _addonStateTracker.GetCloseVersion(addonName));
             }
         }
 
-        return false;
+        return null;
     }
 
-    private void StartRinging(DateTime now)
+    private void StartRinging(long now)
     {
         _isRinging = true;
         _ringingStartedAt = now;
         _lastPlayedAt = now;
-        PlayOnceSafe();
+        _playback.Play();
     }
 
     private static bool IsGameWindowInactive()
@@ -163,47 +168,10 @@ public sealed class DutyReadyNotificationService : IDisposable
     {
         if (_isRinging)
         {
-            StopCurrentSound();
+            _playback.Stop();
         }
 
         _isRinging = false;
-    }
-
-    private void PlayOnceSafe()
-    {
-        try
-        {
-            if (File.Exists(AlarmSoundPath))
-            {
-                if (!PlaySound(AlarmSoundPath, IntPtr.Zero, SndFilename | SndAsync | SndNodefault))
-                {
-                    _pluginLog.Warning("Duty ready notification sound playback failed.");
-                }
-
-                return;
-            }
-
-            if (!MessageBeep(MbIconExclamation))
-            {
-                _pluginLog.Warning("Duty ready notification sound playback failed.");
-            }
-        }
-        catch (Exception ex)
-        {
-            _pluginLog.Warning(ex, "Duty ready notification sound playback failed.");
-        }
-    }
-
-    private void StopCurrentSound()
-    {
-        try
-        {
-            PlaySound(null, IntPtr.Zero, 0);
-        }
-        catch (Exception ex)
-        {
-            _pluginLog.Warning(ex, "Duty ready notification sound stop failed.");
-        }
     }
 
     [DllImport("user32.dll", SetLastError = false)]
@@ -217,4 +185,48 @@ public sealed class DutyReadyNotificationService : IDisposable
 
     [DllImport("winmm.dll", CharSet = CharSet.Unicode, SetLastError = false)]
     private static extern bool PlaySound(string? pszSound, IntPtr hmod, uint fdwSound);
+}
+
+internal sealed class DutyReadySoundPlayback(IPluginLog log, Func<bool> playWave, Func<bool> beep, Action stopWave)
+{
+    private bool _ownsPlayback;
+
+    internal void Play()
+    {
+        try
+        {
+            if (playWave())
+            {
+                _ownsPlayback = true;
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            log.Warning(ex, "Duty ready WAV playback failed.");
+        }
+
+        try
+        {
+            if (!beep()) log.Warning("Duty ready notification sound playback failed.");
+        }
+        catch (Exception ex)
+        {
+            log.Warning(ex, "Duty ready notification sound playback failed.");
+        }
+    }
+
+    internal void Stop()
+    {
+        if (!_ownsPlayback) return;
+        _ownsPlayback = false;
+        try
+        {
+            stopWave();
+        }
+        catch (Exception ex)
+        {
+            log.Warning(ex, "Duty ready notification sound stop failed.");
+        }
+    }
 }

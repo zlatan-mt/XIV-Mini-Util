@@ -14,11 +14,20 @@ public sealed unsafe partial class TitleScreenBackgroundService
     private Hook<CalculateCameraCurveLowAndHighPointDelegate>? _curveHook;
     private bool _creatingScene;
 
+    private bool HasNativeHooks => _createSceneHook != null || _updateLobbyHook != null || _loadSceneHook != null
+        || _sceneReadyHook != null || _midPointHook != null || _curveHook != null;
+
     private void InitializeHooks()
     {
+        if (HasNativeHooks)
+        {
+            _hookStatus = "フックの解除待ち";
+            return;
+        }
+
         try
         {
-            if (!_addressResolver.Resolve(_sigScanner, _configuration))
+            if (!_addressResolver.Resolve(_sigScanner))
             {
                 _hookStatus = "接続できません";
                 if (_devDiagnostics.IsEnabled)
@@ -59,25 +68,54 @@ public sealed unsafe partial class TitleScreenBackgroundService
 
     private void LoadLobbySceneDetour(GameLobbyType map)
     {
-        var previous = _loadingMap;
-        _loadingMap = IsPreLogin() ? map : GameLobbyType.None;
-        ResetScene();
-        StopSceneHooks();
+        var hook = _loadSceneHook;
+        var beganLoad = false;
         try
         {
-            _loadSceneHook?.Original(map);
+            if (_hooksReady && !_disposed)
+            {
+                _transition.BeginLoad(map);
+                beganLoad = true;
+                ResetScene(preserveTransition: true);
+                StopSceneHooks();
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, "load-lobby-scene");
+        }
+
+        try
+        {
+            hook?.OriginalDisposeSafe(map);
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, "load-lobby-scene-original");
         }
         finally
         {
-            _loadingMap = previous;
+            if (beganLoad)
+                _transition.EndLoad();
         }
     }
 
     private void LobbySceneLoadedDetour(nint self)
     {
-        _sceneReadyHook?.Original(self);
-        if (_scene is { } scene)
-            TryMaintainCameraFromHook(scene);
+        var hook = _sceneReadyHook;
+        if (hook == null)
+            return;
+
+        try
+        {
+            hook.OriginalDisposeSafe(self);
+            if (_scene is { } scene)
+                TryMaintainCameraFromHook(scene);
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, "lobby-scene-loaded");
+        }
     }
 
     private int CreateSceneDetour(byte* territoryPath, uint territoryId, nint p3, uint layerFilterKey,
@@ -86,112 +124,183 @@ public sealed unsafe partial class TitleScreenBackgroundService
         var hook = _createSceneHook;
         if (hook == null)
             return 0;
-        if (_creatingScene)
-            return hook.Original(territoryPath, territoryId, p3, layerFilterKey, festivals, p6, contentFinderConditionId);
 
         var selected = default(TitleBackgroundCharacterSelectOverrideCandidate);
         var layer = 0u;
+        int? generation = null;
         byte[]? path = null;
         try
         {
-            var map = _loadingMap != GameLobbyType.None ? _loadingMap : _updateMap;
-            if (map == GameLobbyType.None)
-                TryReadCurrentLobbyMap(out map);
-            if (TitleBackgroundWriteGate.CanReplaceScene(IsPreLogin(), _hooksReady, map)
-                && TryGetSelectedCandidate(out selected) && TryResolveLayer(selected, out layer))
+            if (!_creatingScene && _hooksReady && IsPreLogin())
             {
-                ResetScene();
-                LayoutWorld.UnloadPrefetchLayout();
-                path = Encoding.UTF8.GetBytes(selected.TerritoryPath + '\0');
+                var map = ResolveTargetMap();
+                if (TitleBackgroundWriteGate.CanReplaceScene(true, _hooksReady, map)
+                    && TryGetSelectedCandidate(out selected) && TryResolveLayer(selected, out layer))
+                {
+                    ResetScene(preserveTransition: true);
+                    StopSceneHooks();
+                    _transition.SetTarget(map);
+                    generation = _transition.Generation;
+                    LayoutWorld.UnloadPrefetchLayout();
+                    if (layer == 0 && !selected.LayerFilterKeyExplicit && !selected.RequiresSourceBackedLayout)
+                        layer = layerFilterKey;
+                    path = Encoding.UTF8.GetBytes(selected.TerritoryPath + '\0');
+                }
+                else
+                {
+                    generation = _transition.Generation;
+                }
             }
         }
         catch (Exception ex)
         {
-            RecordError(ex, "create-scene");
+            RecordError(ex, "create-scene-prepare");
         }
 
-        if (path == null)
-            return hook.Original(territoryPath, territoryId, p3, layerFilterKey, festivals, p6, contentFinderConditionId);
-
-        if (layer == 0 && !selected.LayerFilterKeyExplicit && !selected.RequiresSourceBackedLayout)
-            layer = layerFilterKey;
-        int result;
+        var wasCreating = _creatingScene;
         _creatingScene = true;
+        int result;
         try
         {
             fixed (byte* overridePath = path)
-                result = hook.Original(overridePath, selected.TerritoryId, p3, layer, festivals, p6, contentFinderConditionId);
+                result = path == null
+                    ? hook.OriginalDisposeSafe(territoryPath, territoryId, p3, layerFilterKey, festivals, p6, contentFinderConditionId)
+                    : hook.OriginalDisposeSafe(overridePath, selected.TerritoryId, p3, layer, festivals, p6, contentFinderConditionId);
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, "create-scene-original");
+            return 0;
         }
         finally
         {
-            _creatingScene = false;
+            _creatingScene = wasCreating;
+            if (generation is { } consumed)
+                _transition.Consume(consumed);
         }
 
-        if (IsPreLogin() && _hooksReady && TryGetSelectedCandidate(out var current) && current.Id == selected.Id)
-        {
-            _scene = new TitleBackgroundScene(++_sceneGeneration, selected, layer);
-            _charaSelectService.SelectedCharacterChanged += OnCharaSelectSelectionChanged;
-            _reloadRequested = false;
-            ArmCamera(_scene.Value);
-            StartSceneHooks();
-            if (_devDiagnostics.IsEnabled)
-                _devDiagnostics.Record("TitleBackground", $"scene-loaded {selected.Id} #{_sceneGeneration}");
-        }
+        if (path != null && generation is { } created)
+            TryRegisterScene(new TitleBackgroundScene(created, selected, layer));
         return result;
+    }
+
+    private void TryRegisterScene(TitleBackgroundScene scene)
+    {
+        try
+        {
+            if (!_transition.IsCurrent(scene.Generation) || !_hooksReady || !IsPreLogin()
+                || !TryGetSelectedCandidate(out var current) || current.Id != scene.Candidate.Id)
+                return;
+
+            if (!StartSceneHooks())
+            {
+                RollBackSceneRegistration(scene);
+                return;
+            }
+            if (!_transition.IsCurrent(scene.Generation))
+                return;
+
+            ArmCamera(scene);
+            _charaSelectService.SelectedCharacterChanged += OnCharaSelectSelectionChanged;
+            _scene = scene;
+            _reloadRequested = false;
+            RecordDevEvent($"scene-loaded {scene.Candidate.Id} #{scene.Generation}");
+        }
+        catch (Exception ex)
+        {
+            RollBackSceneRegistration(scene);
+            RecordError(ex, "create-scene-register");
+        }
+    }
+
+    private void RollBackSceneRegistration(TitleBackgroundScene scene)
+    {
+        if (_transition.IsCurrent(scene.Generation))
+        {
+            ResetScene();
+            StopSceneHooks();
+        }
     }
 
     private byte LobbyUpdateDetour(GameLobbyType map, int time)
     {
-        var previous = _updateMap;
-        _updateMap = map;
+        var hook = _updateLobbyHook;
         try
         {
-            if (IsPreLogin() && _hooksReady && TryReadCurrentLobbyMap(out var current))
+            if (_hooksReady && !_transition.LoadInProgress && IsPreLogin() && TryReadCurrentLobbyMap(out var current))
             {
-                if (map != GameLobbyType.CharaSelect)
+                if ((map != GameLobbyType.None && current != map && _transition.Resolve(current) != map)
+                    || (_scene.HasValue && !_transition.HasTarget && map != GameLobbyType.CharaSelect))
                 {
                     ResetScene();
                     StopSceneHooks();
+                    _transition.SetTarget(map);
                 }
+
                 if (GameLobbyTypeHelper.IsTitleCharaSelectTransition(current, map)
                     || (_reloadRequested && current == GameLobbyType.CharaSelect && map == current))
                 {
+                    if (!_transition.HasTarget)
+                        _transition.SetTarget(map);
                     WriteCurrentLobbyMapNone();
                     _reloadRequested = false;
                 }
             }
-
-            return _updateLobbyHook?.Original(map, time) ?? 0;
         }
-        finally
+        catch (Exception ex)
         {
-            _updateMap = previous;
+            RecordError(ex, "lobby-update-prepare");
+        }
+
+        try
+        {
+            return hook?.OriginalDisposeSafe(map, time) ?? 0;
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, "lobby-update-original");
+            return 0;
         }
     }
 
     private void SetCameraCurveMidPointDetour(nint self, float value)
     {
-        _midPointHook?.Original(self, value);
-        if (_scene is not { } scene)
+        var hook = _midPointHook;
+        if (hook == null)
             return;
 
-        TryMaintainCameraFromHook(scene, self);
         try
         {
-            TrySynchronizeFruFocusAfterCurveOriginal(scene, self);
+            hook.OriginalDisposeSafe(self, value);
+            if (_scene is { } scene)
+            {
+                TryMaintainCameraFromHook(scene, self);
+                TrySynchronizeFruFocusAfterCurveOriginal(scene, self);
+            }
         }
         catch (Exception ex)
         {
             _fruFocus.Stop();
-            RecordError(ex, "fru-focus");
+            RecordError(ex, "camera-midpoint");
         }
     }
 
     private void CalculateCameraCurveLowAndHighPointDetour(nint self, float value)
     {
-        _curveHook?.Original(self, value);
-        if (_scene is { } scene)
-            TryMaintainCameraFromHook(scene, self);
+        var hook = _curveHook;
+        if (hook == null)
+            return;
+
+        try
+        {
+            hook.OriginalDisposeSafe(self, value);
+            if (_scene is { } scene)
+                TryMaintainCameraFromHook(scene, self);
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, "camera-low-high");
+        }
     }
 
     private bool TryReadCurrentLobbyMap(out GameLobbyType map)
@@ -209,7 +318,7 @@ public sealed unsafe partial class TitleScreenBackgroundService
 
     private void WriteCurrentLobbyMapNone()
     {
-        if (IsPreLogin() && _addressResolver.LobbyCurrentMap != 0)
+        if (_hooksReady && IsPreLogin() && _addressResolver.LobbyCurrentMap != 0)
             *(short*)_addressResolver.LobbyCurrentMap = (short)GameLobbyType.None;
     }
 
@@ -224,21 +333,12 @@ public sealed unsafe partial class TitleScreenBackgroundService
         DisposeHook(ref _createSceneHook);
     }
 
-    private void StartSceneHooks()
+    private bool StartSceneHooks()
     {
-        try
-        {
-            _sceneReadyHook?.Enable();
-            _midPointHook?.Enable();
-            _curveHook?.Enable();
-            if (!_backdropRegistered)
-                RegisterLoginWaitBackdrop();
-        }
-        catch (Exception ex)
-        {
-            StopSceneHooks();
-            RecordError(ex, "scene-hooks-start");
-        }
+        _sceneReadyHook?.Enable();
+        _midPointHook?.Enable();
+        _curveHook?.Enable();
+        return RegisterLoginWaitBackdrop();
     }
 
     private void StopSceneHooks()
@@ -271,11 +371,10 @@ public sealed unsafe partial class TitleScreenBackgroundService
 
     private void DisposeHook<T>(ref Hook<T>? hook) where T : Delegate
     {
-        var previous = hook;
-        hook = null;
         try
         {
-            previous?.Dispose();
+            hook?.Dispose();
+            hook = null;
         }
         catch (Exception ex)
         {

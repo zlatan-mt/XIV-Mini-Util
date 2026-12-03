@@ -10,23 +10,32 @@ namespace XivMiniUtil.Services.Submarine;
 
 internal static class SubmarineNotificationDispatcher
 {
-    public static async Task SendSafeAsync(
+    public static async Task<DiscordDelivery> SendSafeAsync(
         DiscordService discordService,
         IPluginLog pluginLog,
         string characterName,
         string world,
-        List<SubmarineData> submarines)
+        IReadOnlyList<SubmarineData> submarines)
     {
         try
         {
-            await discordService.SendDispatchNotificationAsync(
+            var delivery = await discordService.SendDispatchNotificationAsync(
                 characterName,
                 world,
-                submarines);
+                submarines).ConfigureAwait(false);
+            if (delivery.Result == DiscordDeliveryResult.Rejected)
+            {
+                if (delivery.StatusCode is { } status)
+                    pluginLog.Warning("Discarding submarine notification after Discord rejected it (HTTP {0}).", (int)status);
+                else
+                    pluginLog.Warning("Discarding submarine notification because its webhook URL is invalid.");
+            }
+            return delivery;
         }
         catch (Exception ex)
         {
-            pluginLog.Error(ex, "Failed to send submarine dispatch notification.");
+            pluginLog.Error("Failed to send submarine dispatch notification ({0}).", ex.GetType().Name);
+            return new(DiscordDeliveryResult.Unknown);
         }
     }
 }

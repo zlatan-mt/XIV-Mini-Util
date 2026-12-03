@@ -79,6 +79,8 @@ public sealed class ChatService
             ? location.AreaName
             : $"{location.AreaName} {location.SubAreaName}";
 
-        return $"{areaLabel} / {location.NpcName} ";
+        var transaction = location.Price == 0 || location.ReceiveHq ? $" / {location.ReceiveLabel}" : string.Empty;
+        var condition = location.ConditionNote is "" or "条件なし" ? string.Empty : $" / {location.ConditionNote}";
+        return $"{areaLabel} / {location.NpcName}{transaction}{condition} ";
     }
 }

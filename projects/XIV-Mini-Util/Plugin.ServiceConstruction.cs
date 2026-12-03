@@ -79,7 +79,9 @@ public sealed partial class Plugin : IDalamudPlugin
         try
         {
             _configuration = pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-            _configuration.Initialize(pluginInterface);
+            TitleBackgroundLegacyRecovery.Initialize(
+                pluginInterface.GetPluginConfigDirectory(), _configuration,
+                recovered => _configuration.Initialize(pluginInterface, recovered), pluginLog);
             var devDiagnostics = new DevDiagnosticsService(_configuration);
             devDiagnostics.Record("Plugin", "プラグインの初期化を開始しました。");
 
@@ -87,7 +89,7 @@ public sealed partial class Plugin : IDalamudPlugin
             var inventoryCacheService = new InventoryCacheService(inventoryService, pluginLog);
             var jobService = new JobService(playerState, pluginLog);
             var gameUiService = new GameUiService(gameGui, pluginLog);
-            _addonStateTracker = new AddonStateTracker(addonLifecycle, pluginLog);
+            _addonStateTracker = new AddonStateTracker(addonLifecycle, pluginLog, gameGui);
             _addonStateTracker.Register(GameUiConstants.MaterializeAddonName);
             _addonStateTracker.Register(GameUiConstants.MaterializeDialogAddonName);
             _addonStateTracker.Register(GameUiConstants.MateriaRetrieveDialogAddonName);

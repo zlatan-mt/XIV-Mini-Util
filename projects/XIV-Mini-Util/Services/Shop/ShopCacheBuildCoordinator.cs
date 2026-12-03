@@ -18,7 +18,7 @@ internal sealed class ShopCacheBuildCoordinator : IDisposable
 
     public bool IsCurrent(int buildGeneration) => buildGeneration == Generation;
 
-    public Task Start(bool rebuild, Func<int, CancellationToken, Task> build)
+    public Task Start(bool rebuild, Func<int, CancellationToken, Task> build, Action? onStarted = null)
     {
         lock (syncRoot)
         {
@@ -34,6 +34,7 @@ internal sealed class ShopCacheBuildCoordinator : IDisposable
             cancellation = source;
             retryRequired = false;
             var buildGeneration = ++generation;
+            onStarted?.Invoke();
             currentTask = Task.Run(async () =>
             {
                 try
@@ -66,14 +67,15 @@ internal sealed class ShopCacheBuildCoordinator : IDisposable
         }
     }
 
-    public void Cancel()
+    public void Cancel(Action? onCanceled = null)
     {
         lock (syncRoot)
         {
-            if (cancellation != null)
+            if (!disposed && cancellation != null)
             {
                 generation++;
                 retryRequired = true;
+                onCanceled?.Invoke();
                 cancellation.Cancel();
             }
         }

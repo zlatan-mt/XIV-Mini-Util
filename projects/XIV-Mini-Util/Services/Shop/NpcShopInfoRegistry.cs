@@ -22,11 +22,6 @@ internal sealed class NpcShopInfoRegistry
             result[shopId] = list;
         }
 
-        if (list.Exists(info => info.NpcId == npcId))
-        {
-            return false;
-        }
-
         var info = new NpcShopInfo(
             npcId,
             npcName,
@@ -39,6 +34,9 @@ internal sealed class NpcShopInfoRegistry
             locInfo?.MapX ?? 0,
             locInfo?.MapY ?? 0,
             locInfo?.IsManuallyAdded ?? false);
+
+        if (list.Contains(info))
+            return false;
 
         list.Add(info);
         return true;

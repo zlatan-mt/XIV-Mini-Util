@@ -10,22 +10,25 @@ public enum SubmarineStatus
     Completed
 }
 
-public class SubmarineData
+public sealed record SubmarineData
 {
-    public string Name { get; set; } = string.Empty;
-    public ushort Rank { get; set; }
+    public string Name { get; init; } = string.Empty;
+    public ushort Rank { get; init; }
     
     // 常にUTCで保持
-    public DateTime ReturnTime { get; set; }
-    public DateTime RegisterTime { get; set; }
-    public DateTime LastNotifiedReturnTime { get; set; } = DateTime.MinValue;
+    public DateTime ReturnTime { get; init; }
+    public DateTime RegisterTime { get; init; }
+    public DateTime LastNotifiedReturnTime { get; init; } = DateTime.MinValue;
+
+    public DateTime ObservedAtUtc { get; init; }
 
     [JsonConverter(typeof(JsonStringEnumConverter))]
-    public SubmarineStatus Status { get; set; } = SubmarineStatus.Unknown;
+    public SubmarineStatus Status { get; init; } = SubmarineStatus.Unknown;
 }
 
-public class CharacterSubmarines
+public sealed record CharacterSubmarines
 {
-    public string CharacterName { get; set; } = string.Empty;
-    public List<SubmarineData> Submarines { get; set; } = new();
+    public string CharacterName { get; init; } = string.Empty;
+    public IReadOnlyList<SubmarineData> Submarines { get; init; } = [];
+    public DateTime RosterObservedAtUtc { get; init; }
 }

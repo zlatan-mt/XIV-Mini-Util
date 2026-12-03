@@ -27,7 +27,7 @@ Test(8, "shop item id normalization handles normal hq and zero ids", () =>
         && ContextMenuService.NormalizeItemId(0) == 0
         && ContextMenuService.GetItemQuality(42) == UniversalisItemQuality.Normal
         && ContextMenuService.GetItemQuality(1000042) == UniversalisItemQuality.HighQuality
-        && ContextMenuService.GetItemQuality(1000000) == UniversalisItemQuality.HighQuality;
+        && ContextMenuService.GetItemQuality(1000000) == UniversalisItemQuality.Normal;
 });
 
 Test(9, "shop names fall back to stable labels when source names are missing", () =>

@@ -2,11 +2,9 @@
 // Description: マップ座標から最寄りのエーテライトを検索してテレポする
 // Reason: 検索結果の場所へ素早く移動できるようにするため
 // RELEVANT FILES: projects/XIV-Mini-Util/Windows/ShopSearchResultWindow.cs, projects/XIV-Mini-Util/Models/Shop/ShopLocationInfo.cs
-using Dalamud.Game.ClientState.Aetherytes;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using Lumina.Excel.Sheets;
-using LuminaMap = Lumina.Excel.Sheets.Map;
 
 namespace XivMiniUtil.Services.Common;
 
@@ -71,9 +69,12 @@ public sealed class TeleportService
     /// <summary>
     /// 指定した販売場所の最寄りエーテライト情報を取得
     /// </summary>
-    public AetheryteInfo? GetNearestAetheryteInfo(ShopLocationInfo location)
+    public AetheryteInfo? GetNearestAetheryteInfo(ShopLocationInfo location) =>
+        GetNearestAetheryteInfo(location, unlocked: null);
+
+    internal AetheryteInfo? GetNearestAetheryteInfo(ShopLocationInfo location, IReadOnlySet<uint>? unlocked)
     {
-        var aetheryte = FindNearestAetheryte(location.TerritoryTypeId, location.MapX, location.MapY);
+        var aetheryte = FindNearestAetheryte(location.TerritoryTypeId, location.MapX, location.MapY, unlocked);
         if (aetheryte == null)
         {
             return null;
@@ -88,7 +89,14 @@ public sealed class TeleportService
     public bool IsAetheryteUnlocked(uint aetheryteId) =>
         _aetheryteList.Any(entry => entry.AetheryteId == aetheryteId);
 
-    private AetheryteEntry? FindNearestAetheryte(uint territoryTypeId, float mapX, float mapY)
+    internal void ReadUnlockedAetherytes(HashSet<uint> destination)
+    {
+        destination.Clear();
+        foreach (var entry in _aetheryteList)
+            destination.Add(entry.AetheryteId);
+    }
+
+    private AetheryteEntry? FindNearestAetheryte(uint territoryTypeId, float mapX, float mapY, IReadOnlySet<uint>? unlocked = null)
     {
         EnsureAetheryteCache();
         if (!_aetheryteCacheReady)
@@ -96,21 +104,32 @@ public sealed class TeleportService
             return null;
         }
 
-        if (!_aetheryteByTerritory.TryGetValue(territoryTypeId, out var entries) || entries.Count == 0)
+        if (unlocked == null)
         {
-            return FindRelatedAetheryte(territoryTypeId);
+            var current = new HashSet<uint>();
+            ReadUnlockedAetherytes(current);
+            unlocked = current;
         }
 
-        AetheryteEntry? nearest = null;
-        var minDistance = float.MaxValue;
+        if (_aetheryteByTerritory.TryGetValue(territoryTypeId, out var entries)
+            && SelectNearest(entries, unlocked, mapX, mapY) is { } nearest)
+            return nearest;
 
+        return FindRelatedAetheryte(territoryTypeId, unlocked);
+    }
+
+    internal static AetheryteEntry? SelectNearest(
+        IEnumerable<AetheryteEntry> entries, IReadOnlySet<uint> unlocked, float mapX, float mapY)
+    {
+        AetheryteEntry? nearest = null;
+        var minDistance = float.PositiveInfinity;
         foreach (var entry in entries)
         {
-            // 距離計算
+            if (!unlocked.Contains(entry.AetheryteId)) continue;
+
             var dx = entry.MapX - mapX;
             var dy = entry.MapY - mapY;
-            var distance = MathF.Sqrt(dx * dx + dy * dy);
-
+            var distance = dx * dx + dy * dy;
             if (distance < minDistance)
             {
                 minDistance = distance;
@@ -118,17 +137,10 @@ public sealed class TeleportService
             }
         }
 
-        // 同じTerritoryTypeで見つからなかった場合、関連するエーテライトを検索
-        // （例：リムサ・ロミンサ上甲板層 → リムサ・ロミンサ・エーテライトプラザ）
-        if (nearest == null)
-        {
-            nearest = FindRelatedAetheryte(territoryTypeId);
-        }
-
         return nearest;
     }
 
-    private AetheryteEntry? FindRelatedAetheryte(uint territoryTypeId)
+    private AetheryteEntry? FindRelatedAetheryte(uint territoryTypeId, IReadOnlySet<uint> unlocked)
     {
         // 三大都市の関連マッピング
         var relatedTerritories = new Dictionary<uint, uint>
@@ -151,8 +163,11 @@ public sealed class TeleportService
             return null;
         }
 
-        return entries[0];
+        return entries.FirstOrDefault(entry => unlocked.Contains(entry.AetheryteId));
     }
+
+    internal static bool MatchesAetheryteMarker(byte dataType, uint dataKey, uint aetheryteId) =>
+        dataType == 3 && dataKey == aetheryteId;
 
     private void EnsureAetheryteCache()
     {
@@ -162,7 +177,8 @@ public sealed class TeleportService
         }
 
         var aetheryteSheet = _dataManager.GetExcelSheet<Aetheryte>();
-        if (aetheryteSheet == null)
+        var markerSheet = _dataManager.GetSubrowExcelSheet<MapMarker>();
+        if (aetheryteSheet == null || markerSheet == null)
         {
             return;
         }
@@ -191,8 +207,25 @@ public sealed class TeleportService
                 continue;
             }
 
-            var mapX = MapCoordinateConverter.ConvertFromShort(aetheryte.AetherstreamX, aetheryteMap.Value.OffsetX, aetheryteMap.Value.SizeFactor);
-            var mapY = MapCoordinateConverter.ConvertFromShort(aetheryte.AetherstreamY, aetheryteMap.Value.OffsetY, aetheryteMap.Value.SizeFactor);
+            var map = aetheryteMap.Value;
+            if (map.SizeFactor == 0 || !markerSheet.TryGetRow(map.MapMarkerRange, out var markers))
+            {
+                continue;
+            }
+
+            MapMarker? match = null;
+            foreach (var marker in markers)
+            {
+                if (MatchesAetheryteMarker(marker.DataType, marker.DataKey.RowId, aetheryte.RowId))
+                {
+                    match = marker;
+                    break;
+                }
+            }
+
+            if (match is not { } aetheryteMarker) continue;
+            var mapX = MapCoordinateConverter.ConvertFromMarker(aetheryteMarker.X, map.SizeFactor);
+            var mapY = MapCoordinateConverter.ConvertFromMarker(aetheryteMarker.Y, map.SizeFactor);
             var name = aetheryte.PlaceName.ValueNullable?.Name.ToString() ?? "不明";
 
             if (!_aetheryteByTerritory.TryGetValue(territoryId, out var list))

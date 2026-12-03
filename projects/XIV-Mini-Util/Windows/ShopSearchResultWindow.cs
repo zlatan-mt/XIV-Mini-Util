@@ -24,8 +24,10 @@ public sealed class ShopSearchResultWindow : Window, IDisposable
     private readonly Configuration _configuration;
     private SearchResult? _result;
     private IReadOnlyList<ShopLocationInfo> _displayLocations = Array.Empty<ShopLocationInfo>();
-    private readonly Dictionary<int, AetheryteInfo?> _aetheryteInfoCache = new();
-    private readonly Dictionary<int, bool> _aetheryteUnlockCache = new();
+    private readonly AetheryteInfo?[] _nearestAetherytes = new AetheryteInfo?[MaxTeleportButtons];
+    private HashSet<uint> _unlockedAetherytes = new();
+    private HashSet<uint> _currentUnlocks = new();
+    private bool _nearestAetherytesDirty;
     private int _selectedIndex = -1;
     private string _priceSummary = string.Empty;
     private bool _priceSummaryDisabled;
@@ -51,19 +53,20 @@ public sealed class ShopSearchResultWindow : Window, IDisposable
         _displayLocations = result.Locations.Take(MaxDisplayResults).ToList();
         _locationCount = result.Locations.Count;
         _priceSummary = BuildPriceSummary(result.Locations, out _priceSummaryDisabled);
-        _aetheryteInfoCache.Clear();
-        _aetheryteUnlockCache.Clear();
+        _nearestAetherytesDirty = true;
         _selectedIndex = -1;
+    }
 
-        // 描画中に重い処理をしないため、表示対象の情報を先にキャッシュ
-        for (var i = 0; i < _displayLocations.Count; i++)
-        {
-            var location = _displayLocations[i];
-            var aetheryteInfo = _teleportService.GetNearestAetheryteInfo(location);
-            _aetheryteInfoCache[i] = aetheryteInfo;
-            _aetheryteUnlockCache[i] = aetheryteInfo != null
-                && _teleportService.IsAetheryteUnlocked(aetheryteInfo.AetheryteId);
-        }
+    private void UpdateNearestAetherytes()
+    {
+        _teleportService.ReadUnlockedAetherytes(_currentUnlocks);
+        if (!_nearestAetherytesDirty && _currentUnlocks.SetEquals(_unlockedAetherytes))
+            return;
+
+        (_unlockedAetherytes, _currentUnlocks) = (_currentUnlocks, _unlockedAetherytes);
+        for (var i = 0; i < Math.Min(_displayLocations.Count, MaxTeleportButtons); i++)
+            _nearestAetherytes[i] = _teleportService.GetNearestAetheryteInfo(_displayLocations[i], _unlockedAetherytes);
+        _nearestAetherytesDirty = false;
     }
 
     public override void Draw()
@@ -80,6 +83,7 @@ public sealed class ShopSearchResultWindow : Window, IDisposable
             return;
         }
 
+        UpdateNearestAetherytes();
         DrawItemInfo(_result);
         ImGui.Separator();
         DrawLocationTable(_displayLocations);
@@ -178,12 +182,14 @@ public sealed class ShopSearchResultWindow : Window, IDisposable
             // NPC列
             ImGui.TableSetColumnIndex(1);
             ImGui.Text(location.NpcName);
+            if (location.Price == 0 || location.ReceiveHq)
+                ImGui.TextDisabled(location.ReceiveLabel);
 
             // 座標列
             ImGui.TableSetColumnIndex(2);
             ImGui.Text($"X:{location.MapX:0.0} Y:{location.MapY:0.0}");
 
-            // テレポ列（上位3件のみ表示）
+            // テレポ列（MaxTeleportButtons 件まで表示）
             ImGui.TableSetColumnIndex(3);
             ImGui.PushID(i);
             if (i < MaxTeleportButtons)
@@ -202,37 +208,14 @@ public sealed class ShopSearchResultWindow : Window, IDisposable
 
     private void DrawRowTeleportButton(ShopLocationInfo location, int rowIndex)
     {
-        if (!_aetheryteInfoCache.TryGetValue(rowIndex, out var aetheryteInfo))
-        {
-            aetheryteInfo = _teleportService.GetNearestAetheryteInfo(location);
-            _aetheryteInfoCache[rowIndex] = aetheryteInfo;
-        }
-        if (aetheryteInfo == null)
+        if (_nearestAetherytes[rowIndex] is not { } aetheryteInfo)
         {
             ImGui.TextDisabled("-");
             return;
         }
 
-        if (!_aetheryteUnlockCache.TryGetValue(rowIndex, out var isUnlocked))
-        {
-            isUnlocked = _teleportService.IsAetheryteUnlocked(aetheryteInfo.AetheryteId);
-            _aetheryteUnlockCache[rowIndex] = isUnlocked;
-        }
-        var buttonId = $"{aetheryteInfo.Name}##{rowIndex}";
-
-        if (!isUnlocked)
-        {
-            ImGui.BeginDisabled();
-            ImGui.SmallButton(buttonId);
-            ImGui.EndDisabled();
-        }
-        else
-        {
-            if (ImGui.SmallButton(buttonId))
-            {
-                _teleportService.TeleportToNearestAetheryte(location);
-            }
-        }
+        if (ImGui.SmallButton($"{aetheryteInfo.Name}##{rowIndex}"))
+            _teleportService.TeleportToNearestAetheryte(location);
     }
 
     private void DrawSelectedDetails(IReadOnlyList<ShopLocationInfo> locations)

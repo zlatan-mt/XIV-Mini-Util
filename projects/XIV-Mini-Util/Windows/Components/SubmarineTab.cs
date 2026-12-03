@@ -80,7 +80,7 @@ public sealed class SubmarineTab : ITabComponent
     {
     }
 
-    private void DrawSubmarineList(List<SubmarineData> submarines)
+    private void DrawSubmarineList(IReadOnlyList<SubmarineData> submarines)
     {
         if (submarines.Count == 0)
         {

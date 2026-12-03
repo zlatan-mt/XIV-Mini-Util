@@ -3,6 +3,7 @@
 // Reason: ShopDataCacheの責務を分離して保守性を高める
 // RELEVANT FILES: projects/XIV-Mini-Util/Services/ShopDataCache.cs
 using Dalamud.Plugin.Services;
+using System.Numerics;
 using Lumina.Data.Files;
 using Lumina.Data.Parsing.Layer;
 using Lumina.Excel;
@@ -22,298 +23,188 @@ internal sealed class NpcLocationResolver
         _pluginLog = pluginLog;
     }
 
-    public Dictionary<uint, NpcLocationInfo> BuildNpcLocationMapping(ExcelSheet<Level> levelSheet)
+    public Dictionary<uint, List<NpcLocationInfo>> BuildNpcLocationMapping(
+        ExcelSheet<Level> levelSheet,
+        ExcelSheet<TerritoryType> territorySheet,
+        ExcelSheet<Map> mapSheet,
+        CancellationToken cancellationToken)
     {
-        var result = new Dictionary<uint, NpcLocationInfo>();
-
-        // Step 0: 手動登録のNPC位置を先に追加
-        AddManualNpcLocations(result);
-
-        // Step 1: Level sheetからNPC位置を取得
+        var result = new Dictionary<uint, List<NpcLocationInfo>>();
         foreach (var level in levelSheet)
         {
-            if (level.RowId == 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (level.Type == 8 && level.Object.RowId != 0
+                && level.Territory.ValueNullable is { } territory && level.Map.ValueNullable is { SizeFactor: > 0 } map)
             {
-                continue;
+                AddLocation(result, level.Object.RowId, CreateLocation(territory, map, level.X, level.Z));
             }
-
-            // Level.Type == 8 がENpc（NPC）を示す
-            if (level.Type != 8)
-            {
-                continue;
-            }
-
-            var objectId = level.Object.RowId;
-            if (objectId == 0 || result.ContainsKey(objectId))
-            {
-                continue;
-            }
-
-            var territory = level.Territory.ValueNullable;
-            var map = level.Map.ValueNullable;
-            if (territory == null || map == null)
-            {
-                continue;
-            }
-
-            var areaName = territory.Value.PlaceName.ValueNullable?.Name.ToString() ?? string.Empty;
-            var subAreaName = map.Value.PlaceNameSub.ValueNullable?.Name.ToString() ?? string.Empty;
-
-            var mapX = MapCoordinateConverter.ConvertFromFloat(level.X, map.Value.OffsetX, map.Value.SizeFactor, true);
-            var mapY = MapCoordinateConverter.ConvertFromFloat(level.Z, map.Value.OffsetY, map.Value.SizeFactor, true);
-
-            result[objectId] = new NpcLocationInfo(
-                territory.Value.RowId,
-                areaName,
-                subAreaName,
-                map.Value.RowId,
-                mapX,
-                mapY);
         }
 
-        _pluginLog.Information($"Level sheetからNPC位置取得: {result.Count}件");
+        var mapsByTerritory = mapSheet.Where(map => map.SizeFactor > 0).ToLookup(map => map.TerritoryType.RowId);
+        foreach (var territory in territorySheet)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var bg = territory.Bg.ToString();
+            var levelIndex = bg.IndexOf("/level/", StringComparison.Ordinal);
+            if (territory.RowId == 0 || levelIndex < 0)
+                continue;
 
-        // Step 2: LGBファイルからNPC位置を補完
-        var lgbAddedCount = BuildNpcLocationFromLgbFiles(result);
-        _pluginLog.Information($"LGBファイルからNPC位置追加: {lgbAddedCount}件");
+            var maps = mapsByTerritory[territory.RowId].ToDictionary(map => map.RowId);
+            if (territory.Map.ValueNullable is { SizeFactor: > 0 } mainMap)
+                maps.TryAdd(mainMap.RowId, mainMap);
+            if (maps.Count == 0)
+                continue;
 
+            var basePath = $"bg/{bg[..(levelIndex + 7)]}";
+            var placements = new List<(uint NpcId, Vector3 Position)>();
+            var ranges = new List<MapRange>();
+            ReadPlacementFile($"{basePath}planevent.lgb", placements, ranges, cancellationToken);
+            ReadPlacementFile($"{basePath}bg.lgb", placements, ranges, cancellationToken);
+            if (maps.Count > 1)
+                ReadPlacementFile($"{basePath}planmap.lgb", placements, ranges, cancellationToken);
+
+            var soleMapId = maps.Count == 1 ? maps.Keys.First() : 0;
+            foreach (var (npcId, position) in placements)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var mapId = soleMapId != 0 ? soleMapId : ResolvePlacementMap(position, ranges);
+                if (maps.TryGetValue(mapId, out var map))
+                    AddLocation(result, npcId, CreateLocation(territory, map, position.X, position.Z));
+            }
+        }
+
+        foreach (var (npcId, location) in ManualNpcLocations)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (ResolveManualLocation(territorySheet, location.TerritoryId, location.AreaName, location.X, location.Y) is { } manual)
+                AddLocation(result, npcId, manual);
+        }
+
+        _pluginLog.Debug($"NPC位置取得: {result.Count} ID");
         return result;
     }
 
-    private void AddManualNpcLocations(Dictionary<uint, NpcLocationInfo> result)
+    internal static NpcLocationInfo? ResolveManualLocation(
+        ExcelSheet<TerritoryType> territories, uint territoryId, string areaName, float x, float y)
     {
-        var territorySheet = _dataManager.GetExcelSheet<TerritoryType>();
-        var mapSheet = _dataManager.GetExcelSheet<Map>();
-        if (territorySheet == null || mapSheet == null)
+        if (territories.GetRowOrDefault(territoryId) is not { } territory
+            || territory.Map.ValueNullable is not { SizeFactor: > 0 } map)
+            return null;
+
+        return new NpcLocationInfo(territoryId, areaName, string.Empty, map.RowId, x, y, IsManuallyAdded: true);
+    }
+
+    internal static void AddLocation(Dictionary<uint, List<NpcLocationInfo>> locations, uint npcId, NpcLocationInfo location)
+    {
+        if (!locations.TryGetValue(npcId, out var entries))
         {
+            entries = new List<NpcLocationInfo>();
+            locations.Add(npcId, entries);
+        }
+
+        if (!entries.Exists(existing => existing.TerritoryTypeId == location.TerritoryTypeId
+            && existing.MapId == location.MapId && existing.MapX == location.MapX && existing.MapY == location.MapY))
+        {
+            entries.Add(location);
+        }
+    }
+
+    private static NpcLocationInfo CreateLocation(TerritoryType territory, Map map, float x, float z) =>
+        new(territory.RowId,
+            territory.PlaceName.ValueNullable?.Name.ToString() ?? string.Empty,
+            map.PlaceNameSub.ValueNullable?.Name.ToString() ?? string.Empty,
+            map.RowId,
+            MapCoordinateConverter.ConvertFromFloat(x, map.OffsetX, map.SizeFactor, false),
+            MapCoordinateConverter.ConvertFromFloat(z, map.OffsetY, map.SizeFactor, false));
+
+    private void ReadPlacementFile(
+        string path,
+        List<(uint NpcId, Vector3 Position)> placements,
+        List<MapRange> ranges,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LgbFile? file;
+        try
+        {
+            file = _dataManager.GetFile<LgbFile>(path);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _pluginLog.Debug($"LGBファイル解析エラー: {path} - {ex.Message}");
             return;
         }
 
-        foreach (var (npcId, locData) in ManualNpcLocations)
+        cancellationToken.ThrowIfCancellationRequested();
+        if (file == null)
+            return;
+
+        foreach (var layer in file.Layers)
         {
-            if (result.ContainsKey(npcId))
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var instance in layer.InstanceObjects)
             {
-                continue; // 既に位置情報がある場合はスキップ
-            }
-
-            var territory = territorySheet.GetRow(locData.TerritoryId);
-            if (territory.RowId == 0)
-            {
-                _pluginLog.Warning($"手動NPC位置: Territory {locData.TerritoryId} が見つかりません (NPC:{npcId})");
-                continue;
-            }
-
-            // このTerritoryに対応するMapを検索
-            uint mapId = 0;
-            foreach (var map in mapSheet)
-            {
-                if (map.TerritoryType.RowId == locData.TerritoryId)
+                cancellationToken.ThrowIfCancellationRequested();
+                var transform = instance.Transform;
+                var position = new Vector3(transform.Translation.X, transform.Translation.Y, transform.Translation.Z);
+                if (instance.Object is LayerCommon.ENPCInstanceObject npc && npc.ParentData.ParentData.BaseId != 0)
                 {
-                    mapId = map.RowId;
-                    break;
+                    placements.Add((npc.ParentData.ParentData.BaseId, position));
+                }
+                else if (instance.Object is LayerCommon.MapRangeInstanceObject range
+                    && range.MapEnabled != 0 && range.ParentData.Enabled != 0 && range.Map != 0)
+                {
+                    var rotation = Quaternion.CreateFromYawPitchRoll(
+                        transform.Rotation.Y, transform.Rotation.X, transform.Rotation.Z);
+                    var scale = new Vector3(transform.Scale.X, transform.Scale.Y, transform.Scale.Z);
+                    ranges.Add(new MapRange(range.Map, range.ParentData.Priority, range.ParentData.TriggerBoxShape,
+                        position, Quaternion.Inverse(rotation), Vector3.Abs(scale)));
                 }
             }
-
-            if (mapId == 0)
-            {
-                _pluginLog.Warning($"手動NPC位置: Territory {locData.TerritoryId} のMapが見つかりません (NPC:{npcId})");
-                continue;
-            }
-
-            result[npcId] = new NpcLocationInfo(
-                locData.TerritoryId,
-                locData.AreaName,
-                string.Empty, // SubAreaName
-                mapId,
-                locData.X,
-                locData.Y,
-                IsManuallyAdded: true);
-
-            _pluginLog.Information($"手動NPC位置追加: ID={npcId} @ {locData.AreaName} ({locData.X}, {locData.Y})");
         }
     }
 
-    private int BuildNpcLocationFromLgbFiles(Dictionary<uint, NpcLocationInfo> result)
+    internal static uint ResolvePlacementMap(Vector3 position, IReadOnlyList<MapRange> ranges)
     {
-        var territorySheet = _dataManager.GetExcelSheet<TerritoryType>();
-        var mapSheet = _dataManager.GetExcelSheet<Map>();
-        if (territorySheet == null || mapSheet == null)
+        var bestPriority = int.MinValue;
+        uint mapId = 0;
+        foreach (var range in ranges)
         {
-            return 0;
-        }
-
-        var addedCount = 0;
-        var processedTerritories = 0;
-        var failedFiles = 0;
-
-        // 調査対象のNPC ID（よろず屋など）
-        var targetNpcIds = new HashSet<uint> { 1005422, 1032822 };
-
-        foreach (var territory in territorySheet)
-        {
-            if (territory.RowId == 0)
-            {
+            if (range.Priority < bestPriority || !range.Contains(position))
                 continue;
-            }
 
-            var bg = territory.Bg.ToString();
-            if (string.IsNullOrEmpty(bg))
+            var candidate = range.HasKnownShape ? range.MapId : 0;
+            if (range.Priority > bestPriority)
             {
-                continue;
+                bestPriority = range.Priority;
+                mapId = candidate;
             }
-
-            // planevent.lgbとbg.lgbの両方を試行
-            var lgbPaths = GetLgbFilePaths(bg);
-            if (lgbPaths.Count == 0)
+            else if (mapId != candidate)
             {
-                continue;
-            }
-
-            var territoryProcessed = false;
-            foreach (var lgbPath in lgbPaths)
-            {
-                try
-                {
-                    var lgbFile = _dataManager.GetFile<LgbFile>(lgbPath);
-                    if (lgbFile == null)
-                    {
-                        continue;
-                    }
-
-                    if (!territoryProcessed)
-                    {
-                        processedTerritories++;
-                        territoryProcessed = true;
-                    }
-
-                    addedCount += ParseLgbFileForNpcLocations(lgbFile, territory, mapSheet, result, targetNpcIds);
-                }
-                catch (Exception ex)
-                {
-                    failedFiles++;
-                    if (failedFiles <= 3)
-                    {
-                        _pluginLog.Debug($"LGBファイル解析エラー: {lgbPath} - {ex.Message}");
-                    }
-                }
+                mapId = 0;
             }
         }
 
-        _pluginLog.Information($"LGB処理完了: Territory={processedTerritories}, 失敗={failedFiles}");
-        return addedCount;
+        return mapId;
     }
 
-    private static List<string> GetLgbFilePaths(string bg)
+    internal readonly record struct MapRange(uint MapId, short Priority, TriggerBoxShape Shape,
+        Vector3 Center, Quaternion InverseRotation, Vector3 Extent)
     {
-        // パス例: ffxiv/sea_s1/twn/s1t1/level/s1t1
-        // 出力: bg/ffxiv/sea_s1/twn/s1t1/level/planevent.lgb, bg.lgb
-        var result = new List<string>();
-        var levelIndex = bg.IndexOf("/level/", StringComparison.Ordinal);
-        if (levelIndex < 0)
+        public bool HasKnownShape => Shape is TriggerBoxShape.TriggerBoxShapeBox
+            or TriggerBoxShape.TriggerBoxShapeCylinder or TriggerBoxShape.TriggerBoxShapeSphere;
+
+        public bool Contains(Vector3 position)
         {
-            return result;
-        }
-
-        var basePath = $"bg/{bg[..(levelIndex + 7)]}";
-        result.Add($"{basePath}planevent.lgb");
-        result.Add($"{basePath}bg.lgb");
-        return result;
-    }
-
-    private int ParseLgbFileForNpcLocations(
-        LgbFile lgbFile,
-        TerritoryType territory,
-        ExcelSheet<Map> mapSheet,
-        Dictionary<uint, NpcLocationInfo> result,
-        HashSet<uint> targetNpcIds)
-    {
-        var addedCount = 0;
-
-        // デフォルトマップを取得
-        Map? defaultMap = null;
-        foreach (var map in mapSheet)
-        {
-            if (map.TerritoryType.RowId == territory.RowId)
+            if (Extent.X <= 0 || Extent.Y <= 0 || Extent.Z <= 0)
+                return false;
+            var local = Vector3.Transform(position - Center, InverseRotation) / Extent;
+            return Shape switch
             {
-                defaultMap = map;
-                break;
-            }
-        }
-
-        if (defaultMap == null)
-        {
-            return 0;
-        }
-
-        var areaName = territory.PlaceName.ValueNullable?.Name.ToString() ?? string.Empty;
-        var subAreaName = defaultMap.Value.PlaceNameSub.ValueNullable?.Name.ToString() ?? string.Empty;
-
-        foreach (var layer in lgbFile.Layers)
-        {
-            foreach (var instanceObj in layer.InstanceObjects)
-            {
-                // EventNPCのみ処理
-                if (instanceObj.AssetType != LayerEntryType.EventNPC)
-                {
-                    continue;
-                }
-
-                // NPC IDを取得
-                var npcId = GetNpcIdFromInstanceObject(instanceObj);
-                if (npcId == 0)
-                {
-                    continue;
-                }
-
-                // 調査対象のNPCが見つかった場合はログ出力
-                if (targetNpcIds.Contains(npcId))
-                {
-                    var pos = instanceObj.Transform.Translation;
-                    _pluginLog.Warning($"調査対象NPC発見: ID={npcId} @ {areaName} (Territory:{territory.RowId}, Pos:{pos.X:F1},{pos.Z:F1})");
-                }
-
-                // 既に位置情報がある場合はスキップ（Level sheetの方が正確）
-                if (result.ContainsKey(npcId))
-                {
-                    continue;
-                }
-
-                // 座標を取得
-                var pos2 = instanceObj.Transform.Translation;
-                var mapX = MapCoordinateConverter.ConvertFromFloat(pos2.X, defaultMap.Value.OffsetX, defaultMap.Value.SizeFactor, true);
-                var mapY = MapCoordinateConverter.ConvertFromFloat(pos2.Z, defaultMap.Value.OffsetY, defaultMap.Value.SizeFactor, true);
-
-                result[npcId] = new NpcLocationInfo(
-                    territory.RowId,
-                    areaName,
-                    subAreaName,
-                    defaultMap.Value.RowId,
-                    mapX,
-                    mapY);
-
-                addedCount++;
-            }
-        }
-
-        return addedCount;
-    }
-
-    private static uint GetNpcIdFromInstanceObject(LayerCommon.InstanceObject instanceObj)
-    {
-        // ENPCInstanceObject -> NPCInstanceObject -> BaseId
-        if (instanceObj.Object is not LayerCommon.ENPCInstanceObject eventNpc)
-        {
-            return 0;
-        }
-
-        // ParentData.ParentData.BaseId からNPC IDを取得
-        try
-        {
-            return eventNpc.ParentData.ParentData.BaseId;
-        }
-        catch
-        {
-            return 0;
+                TriggerBoxShape.TriggerBoxShapeCylinder => MathF.Abs(local.Y) <= 1 && local.X * local.X + local.Z * local.Z <= 1,
+                TriggerBoxShape.TriggerBoxShapeSphere => local.LengthSquared() <= 1,
+                _ => MathF.Abs(local.X) <= 1 && MathF.Abs(local.Y) <= 1 && MathF.Abs(local.Z) <= 1,
+            };
         }
     }
 

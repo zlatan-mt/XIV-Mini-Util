@@ -15,7 +15,7 @@ public sealed class SearchTab : ITabComponent
     private readonly ShopDataCache _shopDataCache;
     private readonly ShopSearchService _shopSearchService;
     private string _searchQuery = string.Empty;
-    private List<(uint Id, string Name)> _searchResults = new();
+    private IReadOnlyList<(uint Id, string Name)> _searchResults = Array.Empty<(uint, string)>();
     private bool _isSearching;
     private string? _searchStatusMessage;
     private CancellationTokenSource? _searchCts;
@@ -60,7 +60,7 @@ public sealed class SearchTab : ITabComponent
             _ = ExecuteSearchAsync(_searchQuery);
         }
 
-        List<(uint Id, string Name)> results;
+        IReadOnlyList<(uint Id, string Name)> results;
         bool isSearching;
         string? statusMessage;
         lock (_searchLock)
@@ -81,7 +81,7 @@ public sealed class SearchTab : ITabComponent
 
         ImGui.Separator();
         ImGui.BeginChild("SearchResults", new Vector2(0, -1), true);
-        if (results.Count > 0)
+        if (!isSearching && results.Count > 0)
         {
             ImGui.Text($"検索結果: {results.Count}件");
             foreach (var (id, name) in results)
@@ -120,6 +120,7 @@ public sealed class SearchTab : ITabComponent
             source = new CancellationTokenSource();
             _searchCts = source;
             _isSearching = true;
+            _searchResults = Array.Empty<(uint, string)>();
             _searchStatusMessage = null;
         }
 
@@ -127,7 +128,7 @@ public sealed class SearchTab : ITabComponent
         try
         {
             var results = await Task.Run(
-                () => _shopDataCache.SearchItemsByName(query.Trim(), 50).ToList(), token).ConfigureAwait(false);
+                () => _shopDataCache.SearchItemsByName(query, 50, token).ToList(), token).ConfigureAwait(false);
 
             lock (_searchLock)
             {

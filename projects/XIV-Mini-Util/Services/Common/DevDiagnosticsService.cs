@@ -85,6 +85,12 @@ public sealed partial class DevDiagnosticsService(Configuration configuration)
         out string savedPath)
     {
         var text = BuildSnapshotText(buildInfo, state);
+        savedPath = SaveSnapshot(configDirectory, text);
+        return text;
+    }
+
+    internal string SaveSnapshot(string configDirectory, string text)
+    {
         Directory.CreateDirectory(configDirectory);
         var path = Path.Combine(configDirectory, SnapshotFileName);
         var temporaryPath = Path.Combine(configDirectory, $"{SnapshotFileName}.{Guid.NewGuid():N}.tmp");
@@ -98,8 +104,7 @@ public sealed partial class DevDiagnosticsService(Configuration configuration)
             File.Delete(temporaryPath);
         }
 
-        savedPath = path;
-        return text;
+        return path;
     }
 
     public void Clear()

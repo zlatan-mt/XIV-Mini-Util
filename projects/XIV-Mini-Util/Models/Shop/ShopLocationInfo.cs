@@ -14,4 +14,10 @@ public sealed record ShopLocationInfo(
     float MapY,
     int Price,
     string ConditionNote,
-    bool IsManuallyAdded = false);
+    bool IsManuallyAdded = false,
+    uint NpcId = 0,
+    uint ReceiveCount = 1,
+    bool ReceiveHq = false)
+{
+    internal string ReceiveLabel => $"受取 {ReceiveCount}個（{(ReceiveHq ? "HQ" : "NQ")}）";
+}

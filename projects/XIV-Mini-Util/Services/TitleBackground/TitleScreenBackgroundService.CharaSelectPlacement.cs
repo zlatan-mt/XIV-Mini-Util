@@ -24,7 +24,7 @@ public sealed unsafe partial class TitleScreenBackgroundService
     private void MaintainPlacement(TitleBackgroundScene scene)
     {
         if (!_configuration.TitleBackgroundCharaSelectPlacementEnabled
-            || _configuration.TitleBackgroundCharaSelectPlacementCandidateId != scene.Candidate.Id
+            || _configuration.TitleBackgroundCharaSelectActivePlacementCandidateId != scene.Candidate.Id
             || (!scene.Candidate.ApprovedStaticAnchor.HasValue && !HasSavedPlacement(scene.Candidate)))
             return;
 
@@ -59,9 +59,10 @@ public sealed unsafe partial class TitleScreenBackgroundService
             return;
 
         var pose = isFru
-            ? new TitleBackgroundPlacementPose(anchor, _configuration.TitleBackgroundCharaSelectPlacementRotation)
+            ? new TitleBackgroundPlacementPose(anchor, _configuration.TitleBackgroundCharaSelectPlacementCandidateId == scene.Candidate.Id
+                ? _configuration.TitleBackgroundCharaSelectPlacementRotation : 0f)
             : ReadSavedPlacement();
-        if (!pose.IsFinite || Volatile.Read(ref _selectionChanged) != 0 || !CanWriteScene(scene)
+        if (!pose.IsWithinWriteBounds || Volatile.Read(ref _selectionChanged) != 0 || !CanWriteScene(scene)
             || !_placement.TryConsumeWrite(scene.Generation, actor.IdentityKey, actor.Source))
             return;
 

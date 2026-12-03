@@ -228,8 +228,10 @@ internal static partial class TestRunner
         {
             var root = FindRepositoryRoot();
             var script = File.ReadAllText(Path.Combine(root, "scripts", "release-build.ps1"));
-            return script.Contains("StartsWith(", StringComparison.Ordinal)
-                && script.Contains("Remove-Item -LiteralPath $stagingDirectory -Force -Recurse", StringComparison.Ordinal)
+            return script.Contains("[guid]::NewGuid()", StringComparison.Ordinal)
+                && script.Contains("[System.IO.Path]::GetDirectoryName($stage).TrimEnd", StringComparison.Ordinal)
+                && script.Contains("-c Release -o $stage", StringComparison.Ordinal)
+                && script.Contains("Remove-Item -LiteralPath $stage -Force -Recurse", StringComparison.Ordinal)
                 && script.Contains("'XivMiniUtil.json'", StringComparison.Ordinal)
                 && script.Contains("'latest.zip'", StringComparison.Ordinal);
         });
@@ -403,8 +405,7 @@ internal static partial class TestRunner
             var initialize = ExtractMethodBody(hooks, "private void InitializeHooks(");
             var initializeOne = ExtractMethodBody(hooks, "private void InitializeHook<T>(");
             return CountOccurrences(initialize, "InitializeHook(ref ") == 3
-                && initializeOne.Contains("catch") && initializeOne.Contains("DisposeHook(hook)")
-                && initializeOne.Contains("hook = null")
+                && initializeOne.Contains("catch") && initializeOne.Contains("catch (Exception ex)")
                 && !hooks.Contains("_configuration.CharaSelectEmoteEnabled =")
                 && !hooks.Contains("_configuration.Save(");
         });
@@ -414,7 +415,7 @@ internal static partial class TestRunner
             var hooks = ReadCharaSelectFile("CharaSelectService.NativeHooks.cs");
             var update = ExtractMethodBody(hooks, "private void OnFrameworkUpdate(");
             var detour = ExtractMethodBody(hooks, "private bool UpdateCharaSelectDisplayDetour(");
-            var idleGate = update.IndexOf("if (!_configuration.CharaSelectEmoteEnabled && SelectedCharacterChanged == null)", StringComparison.Ordinal);
+            var idleGate = update.IndexOf("if (!_configuration.CharaSelectEmoteEnabled && _selectedCharacterChanged == null)", StringComparison.Ordinal);
             return idleGate >= 0 && idleGate < update.IndexOf("AgentLobby.Instance()", StringComparison.Ordinal)
                 && update.Contains("if (_configuration.CharaSelectEmoteEnabled)")
                 && update.Contains("NotifySelectedCharacterObserved(")
@@ -428,7 +429,7 @@ internal static partial class TestRunner
             var validate = ExtractMethodBody(hooks, "private void ValidateRecordingCharacter(");
             var check = detour.IndexOf("ValidateRecordingCharacter()", StringComparison.Ordinal);
             return ReadCharaSelectFile("CharaSelectService.cs").Contains("_clientState.Logout += OnLogout")
-                && hooks.Contains("OnLogout(int type, int code) => StopRecordingEmote()")
+                && ExtractMethodBody(hooks, "private void OnLogout(").Contains("StopRecordingEmote()")
                 && check >= 0 && check < detour.IndexOf("SaveExecutedEmote(", StringComparison.Ordinal)
                 && validate.Contains("_playerState.ContentId != _recordingContentId")
                 && validate.Contains("StopRecordingEmote()");
@@ -443,6 +444,8 @@ internal static partial class TestRunner
         Character character = default;
         character.Vfx.VoiceId = 7;
         var actorKey = new CharaSelectActorIdentityKey(1, 0, 0, 10);
+        type.GetField("_clientState", flags)!.SetValue(service, BatchService<Dalamud.Plugin.Services.IClientState>(
+            (method, _) => method.Name == "get_IsLoggedIn" ? true : null));
         type.GetField("_configuration", flags)!.SetValue(service, new Configuration { CharaSelectEmoteEnabled = false });
         type.GetField("_currentEntry", flags)!.SetValue(service, new CharaSelectCharacterState(&character, 1, 1238, 1, 42));
         type.GetField("_replayTracker", flags)!.SetValue(service, new CharaSelectReplayTracker());

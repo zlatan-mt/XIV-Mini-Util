@@ -10,9 +10,9 @@ namespace XivMiniUtil.Services.Desynth;
 
 public sealed class DesynthService : IDisposable
 {
-    private static readonly TimeSpan ActionTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan ResultTimeout = TimeSpan.FromSeconds(10);
-    private static readonly TimeSpan ActionInterval = TimeSpan.FromSeconds(1);
+    private const long ActionTimeout = 5_000;
+    private const long ResultTimeout = 10_000;
+    private const long ActionInterval = 1_000;
 
     private readonly IFramework _framework;
     private readonly ICondition _condition;
@@ -31,11 +31,12 @@ public sealed class DesynthService : IDisposable
     private int _currentItemRemaining;
     private int _dialogCloseVersion;
     private int _processedCount;
-    private int _skippedCount;
-    private bool _resultObserved;
+    private long _plannedQuantity;
+    private int _resultOpenVersion;
+    private int _autoResultOpenVersion;
     private bool _disposed;
-    private DateTime _nextActionAt;
-    private DateTime _deadline;
+    private long _nextActionAt;
+    private long _deadline;
     private DesynthState _state;
 
     public DesynthService(
@@ -59,6 +60,8 @@ public sealed class DesynthService : IDisposable
         _configuration = configuration;
         _addonStateTracker = addonStateTracker;
         _addonStateTracker.Register(GameUiConstants.SalvageDialogAddonName);
+        _addonStateTracker.Register(GameUiConstants.SalvageResultAddonName);
+        _addonStateTracker.Register(GameUiConstants.SalvageAutoDialogAddonName);
 
         _framework.Update += OnFrameworkUpdate;
         _clientState.Logout += OnLogout;
@@ -69,7 +72,7 @@ public sealed class DesynthService : IDisposable
     internal int PreviewVersion { get; private set; }
 
     private bool CanOperate => !_disposed && _configuration.DesynthFeatureEnabled
-        && _inventoryService.IsPlayerLoggedIn && !_condition[ConditionFlag.BetweenAreas];
+        && Enum.IsDefined(_configuration.DesynthTargetMode) && _inventoryService.IsPlayerLoggedIn && !_condition[ConditionFlag.BetweenAreas];
 
     public Task<DesynthResult> StartDesynthAsync(DesynthOptions options)
     {
@@ -93,6 +96,14 @@ public sealed class DesynthService : IDisposable
             return Task.FromResult(new DesynthResult(0, 0, ["分解対象がありません。"]));
         }
 
+        var plannedQuantity = options.Targets.Sum(target => (long)target.Quantity);
+        if (options.Targets.Any(target => target.Quantity <= 0 || target.Quantity > target.Item.Quantity)
+            || ExceedsCurrentCount(plannedQuantity))
+        {
+            return Task.FromResult(new DesynthResult(0, 0, ["分解対象の個数が現在の上限と一致しません。"]));
+        }
+
+        _plannedQuantity = plannedQuantity;
         foreach (var target in options.Targets)
         {
             _pendingItems.Enqueue(target);
@@ -100,19 +111,15 @@ public sealed class DesynthService : IDisposable
 
         _errors.Clear();
         _processedCount = 0;
-        _skippedCount = 0;
         _completionSource = new TaskCompletionSource<DesynthResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        BeginSelecting(DateTime.UtcNow);
+        BeginSelecting(Environment.TickCount64);
         return _completionSource.Task;
     }
 
     public void SyncFromConfiguration()
     {
-        if (!_configuration.DesynthFeatureEnabled)
-        {
-            PreviewVersion++;
-            FinishProcessing("設定で分解が無効になったため停止しました。");
-        }
+        PreviewVersion++;
+        FinishProcessing("設定がインポートされたため分解を停止しました。");
     }
 
     public void Stop() => FinishProcessing("ユーザー操作で分解を停止しました。");
@@ -144,7 +151,14 @@ public sealed class DesynthService : IDisposable
             return;
         }
 
-        var now = DateTime.UtcNow;
+        if (_state != DesynthState.WaitingForResult
+            && (ExceedsCurrentCount(_plannedQuantity) || !_jobService.CheckJobCondition(_configuration.DesynthJobCondition)))
+        {
+            FinishProcessing("現在のジョブまたは個数指定が分解条件を満たさないため停止しました。");
+            return;
+        }
+
+        var now = Environment.TickCount64;
         if (now < _nextActionAt)
         {
             return;
@@ -172,14 +186,14 @@ public sealed class DesynthService : IDisposable
         }
     }
 
-    private void BeginSelecting(DateTime now)
+    private void BeginSelecting(long now)
     {
         _state = DesynthState.Selecting;
         _nextActionAt = now;
-        _deadline = now.Add(ActionTimeout);
+        _deadline = now + ActionTimeout;
     }
 
-    private void SelectNext(DateTime now)
+    private void SelectNext(long now)
     {
         if (_currentItem == null)
         {
@@ -209,29 +223,26 @@ public sealed class DesynthService : IDisposable
             }
 
             _gameUiService.TryOpenSalvageItemSelector();
-            _nextActionAt = now.Add(ActionInterval);
+            _nextActionAt = now + ActionInterval;
             return;
         }
 
         if (!SlotMatches(_currentItem))
         {
-            _skippedCount += _currentItemRemaining;
-            _errors.Add($"所持品が確認時と異なるためスキップ: {_currentItem.Name}");
-            _currentItem = null;
-            BeginSelecting(now.Add(ActionInterval));
+            FinishProcessing($"所持品が確認時と異なるため停止: {_currentItem.Name}");
             return;
         }
 
         _dialogCloseVersion = _addonStateTracker.GetCloseVersion(GameUiConstants.SalvageDialogAddonName);
         _state = DesynthState.WaitingForDialog;
-        _deadline = now.Add(ActionTimeout);
+        _deadline = now + ActionTimeout;
         if (!_gameUiService.TrySelectSalvageItem(_currentItem))
         {
             FinishProcessing("分解対象を選択できないため停止しました。");
         }
     }
 
-    private void ConfirmSelection(DateTime now)
+    private void ConfirmSelection(long now)
     {
         if (_addonStateTracker.GetCloseVersion(GameUiConstants.SalvageDialogAddonName) != _dialogCloseVersion
             || _currentItem == null || !SlotMatches(_currentItem))
@@ -251,6 +262,8 @@ public sealed class DesynthService : IDisposable
             return;
         }
 
+        _resultOpenVersion = _addonStateTracker.GetOpenVersion(GameUiConstants.SalvageResultAddonName);
+        _autoResultOpenVersion = _addonStateTracker.GetOpenVersion(GameUiConstants.SalvageAutoDialogAddonName);
         if (!_gameUiService.TryConfirmDesynth(_currentItem))
         {
             FinishProcessing("分解確認の対象または個数を照合できないため停止しました。");
@@ -258,14 +271,15 @@ public sealed class DesynthService : IDisposable
         }
 
         _state = DesynthState.WaitingForResult;
-        _resultObserved = false;
-        _deadline = now.Add(ResultTimeout);
+        _deadline = now + ResultTimeout;
     }
 
-    private void CheckResult(DateTime now)
+    private void CheckResult(long now)
     {
         var resultVisible = IsResultVisible();
-        _resultObserved |= resultVisible;
+        var resultObserved = resultVisible
+            || _addonStateTracker.GetOpenVersion(GameUiConstants.SalvageResultAddonName) != _resultOpenVersion
+            || _addonStateTracker.GetOpenVersion(GameUiConstants.SalvageAutoDialogAddonName) != _autoResultOpenVersion;
         if (_currentItem == null || now >= _deadline)
         {
             FinishProcessing("分解結果の確認または画面の閉鎖が期限内に完了しなかったため停止しました。");
@@ -273,10 +287,9 @@ public sealed class DesynthService : IDisposable
         }
 
         var after = _currentItem with { Quantity = _currentItem.Quantity - 1 };
-        var consumed = after.Quantity == 0
-            ? _inventoryService.IsSlotEmpty(after.Container, after.Slot)
-            : SlotMatches(after);
-        if (!_resultObserved || !consumed)
+        _inventoryService.TryGetItem(after.Container, after.Slot, out var current);
+        var slotEmpty = current == null && _inventoryService.IsSlotEmpty(after.Container, after.Slot);
+        if (!WasConsumed(_currentItem, current, slotEmpty, resultObserved))
         {
             return;
         }
@@ -284,7 +297,7 @@ public sealed class DesynthService : IDisposable
         if (resultVisible || _gameUiService.IsSalvageResultOpen())
         {
             if (resultVisible) _gameUiService.TryCloseSalvageResult();
-            _nextActionAt = now.Add(ActionInterval);
+            _nextActionAt = now + ActionInterval;
             return;
         }
 
@@ -292,12 +305,24 @@ public sealed class DesynthService : IDisposable
         _currentItemRemaining--;
         _currentItem = _currentItemRemaining > 0 ? after : null;
         _gameUiService.TryRefreshSalvageItemList();
-        BeginSelecting(now.Add(ActionInterval));
+        BeginSelecting(now + ActionInterval);
     }
+
+    private bool ExceedsCurrentCount(long plannedQuantity) => _configuration.DesynthTargetMode == DesynthTargetMode.Count
+        && plannedQuantity > Math.Clamp(_configuration.DesynthTargetCount, 1, 999);
 
     private bool SlotMatches(InventoryItemInfo expected) =>
         _inventoryService.IsSameInventoryItemAvailable(expected, out var current)
-        && current.CanDesynth && current.Quantity == expected.Quantity && current.Flags == expected.Flags;
+        && current.ItemLevel >= _configuration.DesynthMinLevel
+        && current.ItemLevel <= _configuration.DesynthMaxLevel
+        && MatchesPreview(expected, current);
+
+    internal static bool MatchesPreview(InventoryItemInfo expected, InventoryItemInfo current) =>
+        current.CanDesynth && current.Quantity == expected.Quantity && expected.HasSameInstance(current);
+
+    internal static bool WasConsumed(InventoryItemInfo before, InventoryItemInfo? current, bool slotEmpty, bool resultObserved) =>
+        resultObserved && (slotEmpty || (current != null &&
+            (!before.HasSameInstance(current) || current.Quantity == before.Quantity - 1)));
 
     private bool IsResultVisible() => _gameUiService.IsAddonVisible(GameUiConstants.SalvageResultAddonName)
         || _gameUiService.IsAddonVisible(GameUiConstants.SalvageAutoDialogAddonName);
@@ -320,7 +345,7 @@ public sealed class DesynthService : IDisposable
             _pluginLog.Warning(reason);
         }
 
-        completion.TrySetResult(new DesynthResult(_processedCount, _skippedCount, _errors.ToList()));
+        completion.TrySetResult(new DesynthResult(_processedCount, 0, _errors.ToList()));
     }
 
     private enum DesynthState

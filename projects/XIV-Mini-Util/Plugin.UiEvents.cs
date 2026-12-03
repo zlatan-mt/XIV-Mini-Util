@@ -20,10 +20,11 @@ public sealed partial class Plugin
 
     private void OnShopSearchCompleted(SearchResult result)
     {
-        _shopSearchResultWindow.SetResult(result);
-
-        if (_configuration.ShopSearchWindowEnabled && result.Success && result.Locations.Count >= 4)
+        var show = _configuration.ShopSearchWindowEnabled && result.Success && result.Locations.Count >= 4;
+        _shopSearchResultWindow.IsOpen = false;
+        if (show)
         {
+            _shopSearchResultWindow.SetResult(result);
             _shopSearchResultWindow.IsOpen = true;
         }
     }

@@ -5,6 +5,8 @@ namespace XivMiniUtil.Services.TitleBackground;
 internal readonly record struct TitleBackgroundPlacementPose(Vector3 Position, float Rotation)
 {
     public bool IsFinite => TitleBackgroundCameraMath.IsFiniteVector(Position) && float.IsFinite(Rotation);
+    public bool IsWithinWriteBounds => IsFinite && MathF.Abs(Position.X) <= 100000f
+        && MathF.Abs(Position.Y) <= 100000f && MathF.Abs(Position.Z) <= 100000f;
 }
 
 internal static class TitleBackgroundCharaSelectPlacementLogic

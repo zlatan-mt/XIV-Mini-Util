@@ -24,41 +24,52 @@ public sealed class ColorantItemResolver(IGameGui gameGui, ShopDataCache shopDat
         const int selectionValueIndex = 22;
         var count = addon->AtkValuesCount;
         var stain = count > stainValueIndex ? ReadIndex(addon->AtkValues[stainValueIndex]) : -1;
-        var stainItem = stain is > 0 and <= byte.MaxValue ? shopDataCache.GetItemIdFromStain((byte)stain) : 0;
+        var candidates = stain > 0 ? shopDataCache.GetStainItemCandidates((uint)stain) : Array.Empty<uint>();
         var selectedIndex = count > selectionValueIndex ? ReadIndex(addon->AtkValues[selectionValueIndex]) : -1;
         if (selectedIndex < 0)
         {
-            return stainItem;
+            return ResolveSelection(candidates, string.Empty, 0);
         }
 
         var listIndex = 0;
         for (var i = 0; i < count; i++)
         {
             var text = SanitizeAddonText(ExtractString(addon->AtkValues[i]));
-            if (ColorantItemTextParser.IsIgnorableUiText(text)
-                || (!text.Contains("カララント", StringComparison.Ordinal)
-                    && !text.Contains("Colorant", StringComparison.OrdinalIgnoreCase)
-                    && !text.Contains("Dye", StringComparison.OrdinalIgnoreCase)))
+            if (string.IsNullOrEmpty(text) || ColorantItemTextParser.IsIgnorableUiText(text))
             {
                 continue;
             }
+
+            var label = ColorantItemTextParser.TrimItemLabelSuffixes(ColorantItemTextParser.TrimNonLabelSuffix(text));
+            var itemId = shopDataCache.GetItemIdFromName(label);
+            if (!ShopNameIndex.IsLikelyDyeItemName(text) && !shopDataCache.IsLikelyColorantItemId(itemId))
+                continue;
 
             if (listIndex++ != selectedIndex)
             {
                 continue;
             }
 
-            var label = ColorantItemTextParser.TrimNonLabelSuffix(text);
-            var itemId = shopDataCache.GetItemIdFromName(label);
-            if (itemId == 0 || !shopDataCache.IsLikelyColorantItemId(itemId))
-            {
-                return stainItem;
-            }
-
-            return stainItem == 0 || stainItem == itemId ? itemId : 0;
+            return ResolveSelection(candidates, label, shopDataCache.IsLikelyColorantItemId(itemId) ? itemId : 0);
         }
 
-        return stainItem;
+        return 0;
+    }
+
+    internal static bool IsDyeRemover(string label) =>
+        label.Contains("テレビン油", StringComparison.Ordinal)
+        || label.Contains("Terebinth", StringComparison.OrdinalIgnoreCase)
+        || label.Contains("Turpentine", StringComparison.OrdinalIgnoreCase);
+
+    internal static uint ResolveSelection(IReadOnlyList<uint> stainItems, string label, uint selectedItemId)
+    {
+        if (IsDyeRemover(label))
+            return 5728;
+
+        if (selectedItemId != 0)
+            return stainItems.Count == 0 || stainItems.Contains(selectedItemId) ? selectedItemId : 0;
+
+        return string.IsNullOrEmpty(label) && stainItems.Count == 1 ? stainItems[0] : 0;
     }
 
     private static int ReadIndex(AtkValue value) => value.Type switch

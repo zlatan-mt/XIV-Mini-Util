@@ -59,7 +59,7 @@ public sealed unsafe partial class CharaSelectService
 
     private void SelectPreset(Func<Dictionary<ulong, List<uint>>, Dictionary<ulong, int>, ulong, bool> selector)
     {
-        var contentId = ActiveContentId;
+        var contentId = ResolveActivePresetContentId();
         if (contentId == 0)
         {
             return;
@@ -212,8 +212,12 @@ public sealed unsafe partial class CharaSelectService
             return false;
         }
 
+        if (_replayTracker.IsUnavailable(actor.IdentityKey, emoteId))
+            return false;
+
         if (!TryGetEmote(emoteId, out var emote))
         {
+            _replayTracker.MarkUnavailable(actor.IdentityKey, emoteId);
             ResetEmoteMode();
             return false;
         }
@@ -224,6 +228,7 @@ public sealed unsafe partial class CharaSelectService
 
         if (introId == 0 && loopId == 0)
         {
+            _replayTracker.MarkUnavailable(actor.IdentityKey, emoteId);
             ResetEmoteMode();
             return false;
         }
@@ -234,15 +239,10 @@ public sealed unsafe partial class CharaSelectService
             introId,
             loopId);
 
-        if (!plan.HasTimeline)
-        {
-            ResetEmoteMode();
-            return false;
-        }
-
         ApplyVoiceIfChanged(character, entry!.VoiceId);
         character->SetMode(plan.Mode, plan.ModeParam);
         _emoteActorKey = actor.IdentityKey;
+        _loopingEmote = plan.LoopTimelineId != 0;
 
         if (plan.IntroTimelineId != 0 && plan.LoopTimelineId != 0)
         {
@@ -263,8 +263,9 @@ public sealed unsafe partial class CharaSelectService
     {
         var emoteActorKey = _emoteActorKey;
         _emoteActorKey = default;
+        _loopingEmote = false;
         var entry = _currentEntry;
-        if (!_configuration.CharaSelectEmoteEnabled || emoteActorKey.ContentId == 0
+        if (emoteActorKey.ContentId == 0
             || !TryResolveCurrentEntryActor(entry, out var actor) || actor.IdentityKey != emoteActorKey)
         {
             return;
@@ -295,8 +296,7 @@ public sealed unsafe partial class CharaSelectService
     private void CleanupCharaSelect()
     {
         ResetEmoteMode();
-        ClearReplayState();
-        _currentEntry = null;
+        ClearCharaSelectPointers();
     }
 
     private void ReplaySelectedEmoteIfNeeded(bool force = false)

@@ -60,7 +60,7 @@ public sealed unsafe partial class TitleScreenBackgroundService
         => HasSavedSourceLayout(candidate)
             && _configuration.TitleBackgroundCharaSelectPlacementCandidateId == candidate.Id
             && _configuration.TitleBackgroundCharaSelectPlacementPositionCaptured
-            && ReadSavedPlacement().IsFinite;
+            && ReadSavedPlacement().IsWithinWriteBounds;
 
     private static bool IsActiveLayout(TitleBackgroundScene scene)
     {

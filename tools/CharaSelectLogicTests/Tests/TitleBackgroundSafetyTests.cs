@@ -236,7 +236,7 @@ internal static partial class TestRunner
             var saved = ReadTitleMethod("TitleScreenBackgroundService.CameraProfiles.cs", "private bool TryGetSavedCameraPose(");
             var focus = ReadTitleMethod("TitleScreenBackgroundService.FruFocus.cs", "private void TrySynchronizeFruFocusAfterCurveOriginal(");
             var callback = ReadTitleMethod("TitleScreenBackgroundService.NativeHooks.cs", "private void SetCameraCurveMidPointDetour(");
-            var originalIndex = callback.IndexOf(".Original(", StringComparison.Ordinal);
+            var originalIndex = callback.IndexOf(".OriginalDisposeSafe(", StringComparison.Ordinal);
             return camera.Contains("camera->DirH = pose.Yaw") && camera.Contains("camera->DirV = pose.Pitch")
                 && camera.Contains("camera->Distance = pose.Distance") && camera.Contains("camera->FoV = pose.FovY")
                 && !camera.Contains("LookAtVector") && !camera.Contains("FixOn") && !camera.Contains("SetPosition")
@@ -273,18 +273,18 @@ internal static partial class TestRunner
                 && lobbyUpdate.Contains("map != GameLobbyType.CharaSelect") && lobbyUpdate.Contains("StopSceneHooks()")
                 && CountOccurrences(sceneHooks, "DisableHook(") == 3 && sceneHooks.Contains("DisposeLoginWaitBackdrop()")
                 && CountOccurrences(hooks, "DisposeHook(ref ") == 6 && hooks.Contains("_hooksReady = false")
-                && backdrop.Contains("UnregisterListener") && backdrop.Contains("SetLoginWaitDialogObserver(null)");
+                && backdrop.Contains("UnregisterBackdropListener") && backdrop.Contains("SetLoginWaitDialogObserver(null)");
         });
 
         Test(719, "native hooks require an existing curated scene file", () =>
         {
             var start = ReadTitleMethod("TitleScreenBackgroundService.cs", "private void StartNativeSession(");
-            var createScene = ReadTitleMethod("TitleScreenBackgroundService.NativeHooks.cs", "private int CreateSceneDetour(");
+            var registerScene = ReadTitleMethod("TitleScreenBackgroundService.NativeHooks.cs", "private void TryRegisterScene(");
             var fileCheck = start.IndexOf("!_dataManager.FileExists", StringComparison.Ordinal);
             return TitleBackgroundPathHelper.BuildLvbPath(fru.TerritoryPath) == "bg/ex3/01_nvt_n4/goe/n4gw/level/n4gw.lvb"
                 && fileCheck >= 0 && fileCheck < start.IndexOf("InitializeHooks()", StringComparison.Ordinal)
                 && start.Contains("SetTitleBackgroundTerritoryResolver(ResolveCharacterTerritory)")
-                && createScene.Contains("SelectedCharacterChanged += OnCharaSelectSelectionChanged");
+                && registerScene.Contains("SelectedCharacterChanged += OnCharaSelectSelectionChanged");
         });
 
         Test(720, "Elpis verifies the source layout and matches the captured zero layer exactly", () =>
@@ -320,7 +320,7 @@ internal static partial class TestRunner
             return !update.Contains("MaintainCamera") && cameraHooks.All(signature =>
             {
                 var body = ReadTitleMethod("TitleScreenBackgroundService.NativeHooks.cs", signature);
-                var original = body.IndexOf(".Original(", StringComparison.Ordinal);
+                var original = body.IndexOf(".OriginalDisposeSafe(", StringComparison.Ordinal);
                 return original >= 0 && original < body.IndexOf("TryMaintainCameraFromHook(", StringComparison.Ordinal);
             });
         });
@@ -356,6 +356,7 @@ internal static partial class TestRunner
             type.GetField("_configuration", flags)!.SetValue(service, config);
             type.GetField("_devDiagnostics", flags)!.SetValue(service, new XivMiniUtil.Services.Common.DevDiagnosticsService(config));
             type.GetField("_scene", flags)!.SetValue(service, new TitleBackgroundScene(1, elpis, 3));
+            type.GetField("_cameraReplay", flags)!.SetValue(service, new TitleBackgroundCameraReplay());
             service.ResetSavedCharaSelectView();
             return !service.HasSavedCharaSelectView()
                 && config.TitleBackgroundCharaSelectViewCandidateId == string.Empty && config.TitleBackgroundCharaSelectViewDistance == 0

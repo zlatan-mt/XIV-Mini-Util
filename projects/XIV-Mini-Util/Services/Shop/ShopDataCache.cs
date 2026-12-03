@@ -14,22 +14,16 @@ public sealed class ShopDataCache : IDisposable
     private readonly IDataManager _dataManager;
     private readonly IPluginLog _pluginLog;
     private readonly Configuration _configuration;
-    private readonly ShopNameIndex _nameIndex;
+    private volatile ShopNameIndex? _nameIndex;
     private readonly NpcLocationResolver _npcLocationResolver;
     private readonly EnpcDataShopResolver _enpcDataShopResolver;
     private readonly NpcNameResolver _npcNameResolver;
     private readonly GilShopItemNotes _gilShopItemNotes;
-    private readonly SpecialShopEntryExtractor _specialShopEntryExtractor;
     private readonly NpcShopInfoRegistry _npcShopInfoRegistry;
     private readonly ItemNameResolver _itemNameResolver;
     private readonly NpcShopMappingBuilder _npcShopMappingBuilder;
     private readonly ShopCacheBuildCoordinator _buildCoordinator = new();
-    private readonly Dictionary<byte, uint> _stainToItemId = new();
-    private readonly Dictionary<uint, string> _itemSheetNames = new();
-    private HashSet<uint>? _stainItemIds;
-    private ExcelSheet<Item>? _itemSheet;
     private ExcelSheet<TerritoryType>? _territorySheet;
-    private ExcelSheet<Stain>? _stainSheet;
 
     private volatile ShopCacheSnapshot? _snapshot;
     private volatile ShopCacheBuildStatus _buildStatus = ShopCacheBuildStatus.Idle;
@@ -43,12 +37,10 @@ public sealed class ShopDataCache : IDisposable
         _dataManager = dataManager;
         _pluginLog = pluginLog;
         _configuration = configuration;
-        _nameIndex = new ShopNameIndex(dataManager);
         _npcLocationResolver = new NpcLocationResolver(dataManager, pluginLog);
         _enpcDataShopResolver = new EnpcDataShopResolver();
         _npcNameResolver = new NpcNameResolver();
         _gilShopItemNotes = new GilShopItemNotes();
-        _specialShopEntryExtractor = new SpecialShopEntryExtractor(new SpecialShopCostNoteBuilder());
         _npcShopInfoRegistry = new NpcShopInfoRegistry();
         _itemNameResolver = new ItemNameResolver();
         _npcShopMappingBuilder = new NpcShopMappingBuilder(
@@ -61,7 +53,7 @@ public sealed class ShopDataCache : IDisposable
     }
 
     public bool IsInitialized => _snapshot != null;
-    private bool IsVerboseLogging => _configuration.ShopDataVerboseLogging;
+    private bool IsVerboseLogging => _configuration.DevModeEnabled;
     internal ShopCacheBuildStatus BuildStatus => _buildStatus;
     internal int BuildVersion => _snapshot?.Version ?? 0;
 
@@ -77,7 +69,14 @@ public sealed class ShopDataCache : IDisposable
 
     public void CancelBuild()
     {
-        _buildCoordinator.Cancel();
+        _buildCoordinator.Cancel(() =>
+        {
+            if (_buildStatus.State == ShopCacheBuildState.Running)
+            {
+                _buildStatus = new ShopCacheBuildStatus(
+                    ShopCacheBuildState.Canceled, "Canceled", "ショップデータ構築をキャンセルしました。", 0, 0);
+            }
+        });
     }
 
     public void Dispose()
@@ -99,89 +98,25 @@ public sealed class ShopDataCache : IDisposable
 
     public IReadOnlyList<ShopLocationInfo> GetShopLocations(uint itemId) => GetShopLocations(itemId, out _);
 
-    public string GetItemName(uint itemId) =>
-        _snapshot?.Names.GetValueOrDefault(itemId) ?? _itemSheetNames.GetValueOrDefault(itemId) ?? string.Empty;
+    internal bool HasNpcSale(uint itemId) => _snapshot?.Names.ContainsKey(itemId) == true;
 
-    /// <summary>
-    /// 染色ID（Stain）から対応するアイテムIDを取得する
-    /// </summary>
+    public string GetItemName(uint itemId) =>
+        _snapshot?.Names.GetValueOrDefault(itemId) ?? _nameIndex?.GetItemName(itemId) ?? string.Empty;
+
     public uint GetItemIdFromStain(byte stainId)
     {
-        if (stainId == 0)
-        {
-            return 0;
-        }
-
-        if (_stainToItemId.TryGetValue(stainId, out var cached))
-        {
-            return cached;
-        }
-
-        uint itemId = 0;
-        var stainSheet = _stainSheet ??= _dataManager.GetExcelSheet<Stain>();
-        if (stainSheet != null)
-        {
-            if (stainSheet.GetRowOrDefault(stainId) is { } stainRow)
-            {
-                // StainシートのItem参照はバージョン差があるため反射で取得する
-                itemId = TryGetItemIdFromStainRow(stainRow);
-                if (itemId == 0)
-                {
-                    itemId = TryGetItemIdFromStainName(stainRow);
-                }
-            }
-        }
-
-        _stainToItemId[stainId] = itemId;
-        return itemId;
+        var candidates = GetStainItemCandidates(stainId);
+        return candidates.Count == 0 ? 0 : candidates[0];
     }
 
-    /// <summary>
-    /// アイテム名からIDを取得する（カララント名などの逆引き用）
-    /// </summary>
-    public uint GetItemIdFromName(string itemName)
-    {
-        return _nameIndex.GetItemIdFromName(itemName);
-    }
+    internal IReadOnlyList<uint> GetStainItemCandidates(uint stainId) =>
+        _nameIndex?.GetStainItemCandidates(stainId) ?? Array.Empty<uint>();
 
-    /// <summary>
-    /// アイテムIDが染料（Stain）に紐づくか判定する
-    /// </summary>
-    public bool IsStainItemId(uint itemId)
-    {
-        if (itemId == 0)
-        {
-            return false;
-        }
+    public uint GetItemIdFromName(string itemName) => _nameIndex?.GetItemIdFromName(itemName) ?? 0;
 
-        EnsureStainItemIds();
-        return _stainItemIds != null && _stainItemIds.Contains(itemId);
-    }
+    public bool IsStainItemId(uint itemId) => _nameIndex?.IsStainItem(itemId) == true;
 
-    /// <summary>
-    /// カララント系のアイテムかどうかを簡易判定する（EX含む）
-    /// </summary>
-    public bool IsLikelyColorantItemId(uint itemId)
-    {
-        if (itemId == 0)
-        {
-            return false;
-        }
-
-        if (IsStainItemId(itemId))
-        {
-            return true;
-        }
-
-        var name = GetItemNameFromSheet(itemId);
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return false;
-        }
-
-        return ShopNameIndex.IsLikelyDyeItemName(name);
-    }
-
+    public bool IsLikelyColorantItemId(uint itemId) => _nameIndex?.IsColorant(itemId) == true;
 
     public string GetTerritoryName(uint territoryTypeId)
     {
@@ -215,179 +150,36 @@ public sealed class ShopDataCache : IDisposable
     public IReadOnlyList<ShopTerritoryGroup> GetShopTerritoryGroups() =>
         _snapshot?.TerritoryGroups ?? Array.Empty<ShopTerritoryGroup>();
 
-    /// <summary>
-    /// 名前でアイテムを検索する（販売場所が判明しているアイテムのみ）
-    /// </summary>
-    /// <param name="query">検索クエリ（部分一致）</param>
-    /// <param name="limit">最大件数</param>
-    /// <returns>アイテムIDと名前のリスト</returns>
-    public IEnumerable<(uint Id, string Name)> SearchItemsByName(string query, int limit = 50)
+    public IEnumerable<(uint Id, string Name)> SearchItemsByName(
+        string query, int limit = 50, CancellationToken cancellationToken = default)
     {
         var snapshot = _snapshot;
-        if (snapshot == null || string.IsNullOrWhiteSpace(query))
-        {
-            return Enumerable.Empty<(uint Id, string Name)>();
-        }
+        if (snapshot == null || limit <= 0 || string.IsNullOrWhiteSpace(query))
+            yield break;
 
         var trimmedQuery = query.Trim();
-        return snapshot.Names
-            .Where(kvp => kvp.Value.Contains(trimmedQuery, StringComparison.OrdinalIgnoreCase))
-            .Take(limit)
-            .Select(kvp => (kvp.Key, kvp.Value));
-    }
-
-    private static uint TryGetItemIdFromStainRow(Stain stainRow)
-    {
-        var rowType = stainRow.GetType();
-        var candidates = new[] { "Item", "ItemId", "ItemID" };
-
-        foreach (var name in candidates)
+        foreach (var (id, name) in snapshot.Names)
         {
-            var prop = rowType.GetProperty(name);
-            if (prop == null)
-            {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!name.Contains(trimmedQuery, StringComparison.OrdinalIgnoreCase))
                 continue;
-            }
 
-            var value = prop.GetValue(stainRow);
-            var rowId = TryGetRowId(value);
-            if (rowId is { } id && id != 0)
-            {
-                return id;
-            }
+            yield return (id, name);
+            if (--limit == 0)
+                yield break;
         }
-
-        return 0;
-    }
-
-    private uint TryGetItemIdFromStainName(Stain stainRow)
-    {
-        var stainName = stainRow.Name.ToString();
-        if (string.IsNullOrWhiteSpace(stainName))
-        {
-            return 0;
-        }
-
-        return _nameIndex.GetItemIdFromStainName(stainName);
-    }
-
-    private string GetItemNameFromSheet(uint itemId)
-    {
-        if (itemId == 0)
-        {
-            return string.Empty;
-        }
-
-        var itemSheet = _itemSheet ??= _dataManager.GetExcelSheet<Item>();
-        if (itemSheet == null)
-        {
-            return string.Empty;
-        }
-
-        return _itemNameResolver.GetName(itemSheet, itemId, _itemSheetNames);
-    }
-
-    private void EnsureStainItemIds()
-    {
-        if (_stainItemIds != null)
-        {
-            return;
-        }
-
-        _stainItemIds = new HashSet<uint>();
-        var stainSheet = _stainSheet ??= _dataManager.GetExcelSheet<Stain>();
-        if (stainSheet == null)
-        {
-            return;
-        }
-
-        foreach (var row in stainSheet)
-        {
-            if (row.RowId == 0)
-            {
-                continue;
-            }
-
-            var itemId = TryGetItemIdFromStainRow(row);
-            if (itemId == 0)
-            {
-                itemId = TryGetItemIdFromStainName(row);
-            }
-
-            if (itemId != 0)
-            {
-                _stainItemIds.Add(itemId);
-            }
-        }
-    }
-
-    private static uint? TryGetRowId(object? value)
-    {
-        if (value == null)
-        {
-            return null;
-        }
-
-        if (value is uint directUint)
-        {
-            return directUint;
-        }
-
-        if (value is int directInt && directInt >= 0)
-        {
-            return (uint)directInt;
-        }
-
-        var type = value.GetType();
-        var rowIdProp = type.GetProperty("RowId") ?? type.GetProperty("Id") ?? type.GetProperty("ItemId") ?? type.GetProperty("ItemID");
-        if (rowIdProp != null)
-        {
-            var rowIdValue = rowIdProp.GetValue(value);
-            if (rowIdValue is uint rowIdUint)
-            {
-                return rowIdUint;
-            }
-
-            if (rowIdValue is int rowIdInt && rowIdInt >= 0)
-            {
-                return (uint)rowIdInt;
-            }
-        }
-
-        // LazyRow/RowRefのValue/ValueNullableを辿る
-        var valueNullableProp = type.GetProperty("ValueNullable");
-        if (valueNullableProp != null)
-        {
-            var nestedValue = valueNullableProp.GetValue(value);
-            var nestedRowId = TryGetRowId(nestedValue);
-            if (nestedRowId is { } nested && nested != 0)
-            {
-                return nested;
-            }
-        }
-
-        var valueProp = type.GetProperty("Value");
-        if (valueProp != null)
-        {
-            var nestedValue = valueProp.GetValue(value);
-            var nestedRowId = TryGetRowId(nestedValue);
-            if (nestedRowId is { } nested && nested != 0)
-            {
-                return nested;
-            }
-        }
-
-        return null;
     }
 
     private Task StartBuildAsync(bool rebuild, string reason)
     {
         return _buildCoordinator.Start(
             rebuild,
-            (generation, token) => BuildCacheSafeAsync(generation, token, reason));
+            (generation, token) => BuildCacheSafeAsync(generation, token),
+            () => _buildStatus = new ShopCacheBuildStatus(
+                ShopCacheBuildState.Running, "Start", $"ショップデータ構築開始({reason})...", 0, 0));
     }
 
-    private Task BuildCacheSafeAsync(int generation, CancellationToken cancellationToken, string reason)
+    private Task BuildCacheSafeAsync(int generation, CancellationToken cancellationToken)
     {
         void Report(ShopCacheBuildState state, string phase, string message, int processed = 0)
         {
@@ -397,7 +189,6 @@ public sealed class ShopDataCache : IDisposable
 
         try
         {
-            Report(ShopCacheBuildState.Running, "Start", $"ショップデータ構築開始({reason})...");
             var snapshot = BuildCache(generation, cancellationToken,
                 (phase, message, processed) => Report(ShopCacheBuildState.Running, phase, message, processed));
             var published = false;
@@ -430,14 +221,21 @@ public sealed class ShopDataCache : IDisposable
         Action<string, string, int> report)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!ShopDataSheets.TryLoad(_dataManager, _pluginLog, out var sheets))
+        if (!ShopDataSheets.TryLoad(_dataManager, _pluginLog, out var sheets, cancellationToken))
         {
             throw new InvalidOperationException("Required shop data sheets are unavailable.");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         var gilShopItemSheet = _dataManager.GetSubrowExcelSheet<GilShopItem>()
             ?? throw new InvalidOperationException("GilShopItem sheet is unavailable.");
-        var questSheet = _dataManager.GetExcelSheet<Quest>();
+        cancellationToken.ThrowIfCancellationRequested();
+        var stains = _dataManager.GetExcelSheet<Stain>();
+        cancellationToken.ThrowIfCancellationRequested();
+        var tomestones = _dataManager.GetExcelSheet<TomestonesItem>();
+        var nameIndex = new ShopNameIndex(sheets.ItemSheet, stains, cancellationToken);
+        _buildCoordinator.IfCurrent(generation, () => _nameIndex = nameIndex);
+        var specialShopEntries = new SpecialShopEntryExtractor(new SpecialShopCostNoteBuilder(sheets.ItemSheet, tomestones));
 
         report("NpcMapping", "NPC-Shop マッピング構築開始...", 0);
         var mappings = BuildNpcMappings(sheets, cancellationToken);
@@ -445,19 +243,12 @@ public sealed class ShopDataCache : IDisposable
         var items = new ShopItemIndex();
 
         var stats = ProcessGilShopItems(items, sheets.ItemSheet, gilShopItemSheet,
-            mappings.GilShopInfos, questSheet, cancellationToken, report);
+            mappings.GilShopInfos, cancellationToken, report);
         stats.AddProcessed(ProcessSpecialShops(items, sheets.ItemSheet, sheets.SpecialShopSheet,
-            mappings.SpecialShopInfos, cancellationToken, report));
-
-        var emptyItems = items.Locations.Where(entry => entry.Value.Count == 0).Select(entry => entry.Key).ToList();
-        foreach (var itemId in emptyItems)
-        {
-            items.Locations.Remove(itemId);
-            items.Names.Remove(itemId);
-        }
+            mappings.SpecialShopInfos, specialShopEntries, cancellationToken, report));
 
         var territoryGroups = BuildTerritoryGroups(mappings.GilShopInfos, mappings.SpecialShopInfos, territoryNames);
-        _pluginLog.Information($"[ShopCache:Complete] アイテム {items.Locations.Count}件 / 販売場所 {stats.ProcessedItems}件 / スキップ {stats.SkippedItems}件 / 位置不明除外 {emptyItems.Count}件");
+        _pluginLog.Information($"[ShopCache:Complete] アイテム {items.Locations.Count}件 / 販売場所 {stats.ProcessedItems}件 / スキップ {stats.SkippedItems}件 / 位置不明 {items.Names.Count - items.Locations.Count}件");
         return new ShopCacheSnapshot(generation, items.Locations, items.Names, territoryNames, territoryGroups);
     }
 
@@ -471,6 +262,7 @@ public sealed class ShopDataCache : IDisposable
             sheets.NpcResidentSheet,
             sheets.GilShopSheet,
             sheets.SpecialShopSheet,
+            sheets.TopicSelectSheet,
             sheets.LevelSheet,
             sheets.TerritorySheet,
             sheets.MapSheet,
@@ -482,7 +274,6 @@ public sealed class ShopDataCache : IDisposable
         ExcelSheet<Item> itemSheet,
         SubrowExcelSheet<GilShopItem> gilShopItemSheet,
         Dictionary<uint, List<NpcShopInfo>> npcShopInfos,
-        ExcelSheet<Quest>? questSheet,
         CancellationToken cancellationToken,
         Action<string, string, int> report)
     {
@@ -547,16 +338,15 @@ public sealed class ShopDataCache : IDisposable
                 }
 
                 var price = _gilShopItemNotes.GetPrice(shopItem);
-                var conditionNote = _gilShopItemNotes.GetCondition(shopItem, questSheet);
+                var conditionNote = _gilShopItemNotes.GetCondition(shopItem);
 
                 var addedCount = AddItemLocations(
                     items,
                     itemId,
                     npcInfoList,
-                    npcInfo => npcInfo.ShopId,
-                    npcInfo => npcInfo.ShopName,
-                    price,
-                    conditionNote);
+                    shopId, npcInfoList[0].ShopName, price, conditionNote, 1, shopItem.IsHQ,
+                    $"{string.Join(",", shopItem.QuestRequired.Select(quest => quest.RowId))}|"
+                    + $"{shopItem.AchievementRequired.RowId}:{shopItem.StateRequired}:{shopItem.Patch}");
 
                 stats.AddProcessed(addedCount);
             }
@@ -571,6 +361,7 @@ public sealed class ShopDataCache : IDisposable
         ExcelSheet<Item> itemSheet,
         ExcelSheet<SpecialShop> specialShopSheet,
         Dictionary<uint, List<NpcShopInfo>> npcSpecialShopInfos,
+        SpecialShopEntryExtractor specialShopEntries,
         CancellationToken cancellationToken,
         Action<string, string, int> report)
     {
@@ -578,6 +369,7 @@ public sealed class ShopDataCache : IDisposable
         var specialShopSkipped = 0;
         var processedItems = 0;
         var loggedFirst = false;
+        var lastProgressBucket = 0;
 
         foreach (var shop in specialShopSheet)
         {
@@ -587,12 +379,14 @@ public sealed class ShopDataCache : IDisposable
                 shop,
                 itemSheet,
                 npcSpecialShopInfos,
+                specialShopEntries,
+                cancellationToken,
                 ref processedItems,
                 ref specialShopItems,
                 ref specialShopSkipped,
                 ref loggedFirst);
 
-            if (processedItems > 0 && processedItems % ProgressUpdateInterval == 0)
+            if (TryAdvanceProgress(processedItems, ref lastProgressBucket))
             {
                 report("SpecialShop", $"SpecialShop走査中... {processedItems}件", processedItems);
             }
@@ -607,6 +401,8 @@ public sealed class ShopDataCache : IDisposable
         SpecialShop shop,
         ExcelSheet<Item> itemSheet,
         Dictionary<uint, List<NpcShopInfo>> npcSpecialShopInfos,
+        SpecialShopEntryExtractor specialShopEntries,
+        CancellationToken cancellationToken,
         ref int processedItems,
         ref int specialShopItems,
         ref int specialShopSkipped,
@@ -626,6 +422,7 @@ public sealed class ShopDataCache : IDisposable
 
         for (var entryIndex = 0; entryIndex < shop.Item.Count; entryIndex++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var entry = shop.Item[entryIndex];
             if (IsVerboseLogging)
             {
@@ -636,8 +433,9 @@ public sealed class ShopDataCache : IDisposable
                 entry,
                 itemSheet,
                 npcInfoList,
-                shop.RowId,
+                shop,
                 shopName,
+                specialShopEntries,
                 ref processedItems,
                 ref specialShopItems,
                 ref specialShopSkipped);
@@ -649,13 +447,14 @@ public sealed class ShopDataCache : IDisposable
         SpecialShop.ItemStruct entry,
         ExcelSheet<Item> itemSheet,
         IReadOnlyList<NpcShopInfo> npcInfoList,
-        uint shopId,
+        SpecialShop shop,
         string shopName,
+        SpecialShopEntryExtractor specialShopEntries,
         ref int processedItems,
         ref int specialShopItems,
         ref int specialShopSkipped)
     {
-        foreach (var extracted in _specialShopEntryExtractor.Extract(entry))
+        foreach (var extracted in specialShopEntries.Extract(shop, entry))
         {
             var itemId = extracted.ItemId;
             if (itemId == 0)
@@ -673,73 +472,52 @@ public sealed class ShopDataCache : IDisposable
                 items,
                 itemId,
                 npcInfoList,
-                _ => shopId,
-                _ => shopName,
-                0,
-                extracted.CostNote);
+                shop.RowId, shopName, 0, extracted.CostNote,
+                extracted.ReceiveCount, extracted.ReceiveHq, extracted.Transaction);
 
             processedItems += addedCount;
             specialShopItems += addedCount;
         }
     }
 
-    private static int AddItemLocations(
-        ShopItemIndex items,
-        uint itemId,
-        IReadOnlyList<NpcShopInfo> npcInfoList,
-        Func<NpcShopInfo, uint> shopIdSelector,
-        Func<NpcShopInfo, string> shopNameSelector,
-        int price,
-        string conditionNote)
+    internal static bool TryAdvanceProgress(int processed, ref int lastBucket)
     {
-        if (!items.Locations.TryGetValue(itemId, out var locations))
-        {
-            locations = new List<ShopLocationInfo>();
-            items.Locations[itemId] = locations;
-        }
+        var bucket = processed / ProgressUpdateInterval;
+        if (bucket <= lastBucket)
+            return false;
 
+        lastBucket = bucket;
+        return true;
+    }
+
+    internal static int AddItemLocations(
+        ShopItemIndex items, uint itemId, IReadOnlyList<NpcShopInfo> npcInfoList,
+        uint shopId, string shopName, int price, string conditionNote,
+        uint receiveCount, bool receiveHq, string transaction)
+    {
         var addedCount = 0;
-
-        // 各NPCの販売場所を追加（位置情報があるもののみ）
         foreach (var npcInfo in npcInfoList)
         {
-            if (!ShopLocationValidator.IsValid(npcInfo))
-            {
+            if (!ShopLocationValidator.IsValid(npcInfo) || !items.Seen.Add(new ShopLocationKey(
+                    itemId, shopId, npcInfo.NpcId, npcInfo.TerritoryTypeId, npcInfo.MapId,
+                    npcInfo.MapX, npcInfo.MapY, price, receiveCount, receiveHq, transaction)))
                 continue;
-            }
 
-            var shopId = shopIdSelector(npcInfo);
-            var shopName = shopNameSelector(npcInfo);
-
-            // 重複チェック（同じショップ・同じNPCは追加しない）
-            if (locations.Any(existing =>
-                existing.ShopId == shopId &&
-                existing.NpcName == npcInfo.NpcName &&
-                existing.TerritoryTypeId == npcInfo.TerritoryTypeId))
+            if (!items.Locations.TryGetValue(itemId, out var locations))
             {
-                continue;
+                locations = new List<ShopLocationInfo>();
+                items.Locations.Add(itemId, locations);
             }
 
             locations.Add(new ShopLocationInfo(
-                shopId,
-                shopName,
-                npcInfo.NpcName,
-                npcInfo.TerritoryTypeId,
-                npcInfo.AreaName,
-                npcInfo.SubAreaName,
-                npcInfo.MapId,
-                npcInfo.MapX,
-                npcInfo.MapY,
-                price,
-                conditionNote,
-                npcInfo.IsManuallyAdded));
-
+                shopId, shopName, npcInfo.NpcName, npcInfo.TerritoryTypeId, npcInfo.AreaName, npcInfo.SubAreaName,
+                npcInfo.MapId, npcInfo.MapX, npcInfo.MapY, price, conditionNote, npcInfo.IsManuallyAdded,
+                npcInfo.NpcId, receiveCount, receiveHq));
             addedCount++;
         }
 
         return addedCount;
     }
-
 
     private static Dictionary<uint, string> CacheTerritoryNames(ExcelSheet<TerritoryType> territorySheet)
     {
@@ -824,8 +602,13 @@ public sealed class ShopDataCache : IDisposable
             .ToList();
     }
 
-    private sealed class ShopItemIndex
+    internal readonly record struct ShopLocationKey(
+        uint ItemId, uint ShopId, uint NpcId, uint TerritoryId, uint MapId, float X, float Y,
+        int Price, uint Count, bool Hq, string Transaction);
+
+    internal sealed class ShopItemIndex
     {
+        public HashSet<ShopLocationKey> Seen { get; } = new();
         public Dictionary<uint, List<ShopLocationInfo>> Locations { get; } = new();
         public Dictionary<uint, string> Names { get; } = new();
     }

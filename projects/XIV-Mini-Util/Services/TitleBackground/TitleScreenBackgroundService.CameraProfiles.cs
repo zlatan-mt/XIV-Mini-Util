@@ -10,36 +10,65 @@ internal readonly record struct TitleBackgroundCameraPose(float Yaw, float Pitch
         && float.IsFinite(FovY) && FovY is >= 0.01f and <= 180f;
 }
 
+internal sealed class TitleBackgroundCameraReplay
+{
+    private int _attempts;
+    private int _settleFrames;
+    private int _lastApplyFrame;
+    private int _lastAttemptFrame;
+    private bool _stopped;
+    public bool SavedViewApplied { get; set; }
+
+    public void Reset()
+    {
+        _attempts = 5;
+        _settleFrames = 8;
+        _lastApplyFrame = _lastAttemptFrame = -1;
+        SavedViewApplied = _stopped = false;
+    }
+
+    public void Stop() => _stopped = true;
+
+    public bool CanApply(bool savedView, bool afterCurveOriginal, int frame)
+        => !_stopped && (savedView ? afterCurveOriginal
+            : _attempts > 0 && _settleFrames > 0 && _lastApplyFrame != frame);
+
+    public void RecordMissingCamera(int frame)
+    {
+        if (_lastAttemptFrame == frame)
+            return;
+        _lastAttemptFrame = frame;
+        _attempts--;
+    }
+
+    public bool RecordDefaultApplied(int frame)
+    {
+        _lastApplyFrame = frame;
+        return --_settleFrames == 7;
+    }
+
+    public static float ResolveFacingOffset(string candidate, bool captured, string calibratedCandidate, float offset)
+        => captured && candidate == calibratedCandidate && float.IsFinite(offset) ? offset : 0f;
+}
+
 public sealed unsafe partial class TitleScreenBackgroundService
 {
-    private TitleBackgroundCameraPose? _sceneCameraPose;
-    private bool _replayingSavedView;
-    private int _cameraAttempts;
-    private int _cameraSettleFrames;
-    private int _lastCameraApplyFrame;
-    private int _lastCameraAttemptFrame;
+    private readonly TitleBackgroundCameraReplay _cameraReplay = new();
+    private TitleBackgroundCameraPose? _defaultCameraPose;
     private int _frameworkFrame;
 
     private void ResetCamera()
     {
-        _sceneCameraPose = null;
-        _replayingSavedView = false;
-        _cameraAttempts = _cameraSettleFrames = 0;
-        _lastCameraApplyFrame = _lastCameraAttemptFrame = -1;
+        _defaultCameraPose = null;
+        _cameraReplay.Reset();
     }
 
     private void ArmCamera(TitleBackgroundScene scene)
     {
-        _replayingSavedView = TryGetSavedCameraPose(scene.Candidate.Id, out var pose);
-        if (_replayingSavedView)
-            _sceneCameraPose = pose;
-        else if (!scene.Candidate.ApprovedStaticAnchor.HasValue
+        if (!scene.Candidate.ApprovedStaticAnchor.HasValue
             && !(scene.Candidate.RequiresSourceBackedLayout && HasSavedPlacement(scene.Candidate)))
-            _sceneCameraPose = new TitleBackgroundCameraPose(0f, 0.15f, 2.6f,
+            _defaultCameraPose = new TitleBackgroundCameraPose(0f, 0.15f, 2.6f,
                 TitleBackgroundCameraMath.ClampFovY(_configuration.TitleBackgroundFovY));
-
-        _cameraAttempts = 5;
-        _cameraSettleFrames = 8;
     }
 
     private bool TryGetSavedCameraPose(string candidateId, out TitleBackgroundCameraPose pose)
@@ -60,50 +89,57 @@ public sealed unsafe partial class TitleScreenBackgroundService
         }
         catch (Exception ex)
         {
-            ResetCamera();
+            _cameraReplay.Stop();
             RecordError(ex, "camera-replay");
         }
     }
 
     private void MaintainCamera(TitleBackgroundScene scene, nint self = 0)
     {
-        if (_sceneCameraPose is not { IsUsable: true } pose || _cameraAttempts == 0
-            || _cameraSettleFrames == 0 || _lastCameraApplyFrame == _frameworkFrame || !CanWriteScene(scene))
+        var savedView = TryGetSavedCameraPose(scene.Candidate.Id, out var savedPose);
+        var selectedPose = savedView ? savedPose : _defaultCameraPose;
+        if (selectedPose is not { IsUsable: true } pose
+            || !_cameraReplay.CanApply(savedView, self != 0, _frameworkFrame) || !CanWriteScene(scene))
             return;
 
         var manager = CameraManager.Instance();
         var camera = manager == null ? null : manager->LobbyCamera;
         if (camera == null)
         {
-            if (_lastCameraAttemptFrame != _frameworkFrame)
-            {
-                _lastCameraAttemptFrame = _frameworkFrame;
-                _cameraAttempts--;
-            }
+            if (!savedView)
+                _cameraReplay.RecordMissingCamera(_frameworkFrame);
             return;
         }
         if (self != 0 && self != (nint)camera)
             return;
 
-        _lastCameraApplyFrame = _frameworkFrame;
-        _cameraSettleFrames--;
         camera->DirH = pose.Yaw;
         camera->DirV = pose.Pitch;
         camera->Distance = pose.Distance;
         camera->InterpDistance = pose.Distance;
         camera->FoV = pose.FovY;
-        if (_replayingSavedView && !scene.Candidate.ApprovedStaticAnchor.HasValue
-            && _configuration.TitleBackgroundCharaSelectFacingCalibrationCaptured
-            && _configuration.TitleBackgroundCharaSelectFacingCalibrationCandidateId == scene.Candidate.Id
-            && _charaSelectService.TryResolveCurrentCharaSelectActor(out var actor) && actor.Valid)
+        if (savedView)
         {
-            var yaw = TitleBackgroundCameraMath.NormalizeRadians(pose.Yaw
-                + _configuration.TitleBackgroundCharaSelectFacingCalibrationOffset);
-            if (float.IsFinite(yaw))
-                ((Character*)actor.CharacterAddress)->SetRotation(yaw);
+            if (!scene.Candidate.ApprovedStaticAnchor.HasValue
+                && _charaSelectService.TryResolveCurrentCharaSelectActor(out var actor) && actor.Valid)
+            {
+                var offset = TitleBackgroundCameraReplay.ResolveFacingOffset(scene.Candidate.Id,
+                    _configuration.TitleBackgroundCharaSelectFacingCalibrationCaptured,
+                    _configuration.TitleBackgroundCharaSelectFacingCalibrationCandidateId,
+                    _configuration.TitleBackgroundCharaSelectFacingCalibrationOffset);
+                var yaw = TitleBackgroundCameraMath.NormalizeRadians(pose.Yaw + offset);
+                if (float.IsFinite(yaw))
+                    ((Character*)actor.CharacterAddress)->SetRotation(yaw);
+            }
+
+            if (!_cameraReplay.SavedViewApplied)
+                RecordDevEvent("saved-view-replayed");
+            _cameraReplay.SavedViewApplied = true;
         }
-        if (_cameraSettleFrames == 7)
-            RecordDevEvent(_replayingSavedView ? "saved-view-replayed" : "default-framing-applied");
+        else if (_cameraReplay.RecordDefaultApplied(_frameworkFrame))
+        {
+            RecordDevEvent("default-framing-applied");
+        }
     }
 
     internal bool IsCharaSelectViewCaptureAvailable()

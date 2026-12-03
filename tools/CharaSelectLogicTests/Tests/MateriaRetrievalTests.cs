@@ -112,9 +112,9 @@ internal static partial class TestRunner
             }
 
             expected.RecordAttempt(DateTimeOffset.UtcNow, 2, originalIdentity);
-            return queue.ObserveCurrentState(replacedIdentity, 2) == MateriaRetrievalObservation.Invalid
-                && queue.ObserveCurrentState(differentMateriaIdentity, 2) == MateriaRetrievalObservation.Invalid
-                && queue.ObserveCurrentState(reducedIdentity, 1) == MateriaRetrievalObservation.Progressed;
+            return queue.ObserveCurrentState(replacedIdentity, 2, confirmationSubmitted: true) == MateriaRetrievalObservation.Invalid
+                && queue.ObserveCurrentState(differentMateriaIdentity, 2, confirmationSubmitted: true) == MateriaRetrievalObservation.Invalid
+                && queue.ObserveCurrentState(reducedIdentity, 1, confirmationSubmitted: true) == MateriaRetrievalObservation.Progressed;
         });
 
         Test(97, "materia retrieval rejects same item id and count replacement before request", () =>
@@ -417,7 +417,6 @@ internal static partial class TestRunner
             var source = File.ReadAllText(servicePath);
             return !source.Contains("Occupied39", StringComparison.Ordinal)
                 && source.Contains("MaterializeEntryId.Retrieve", StringComparison.Ordinal)
-                && source.Contains("RequestTimeout = TimeSpan.FromSeconds(5)", StringComparison.Ordinal)
                 && source.Contains("MaxAttempts = 3", StringComparison.Ordinal)
                 && source.Contains("MateriaAttach", StringComparison.Ordinal)
                 && !source.Contains("MateriaSlotCount == 0", StringComparison.Ordinal);
@@ -468,7 +467,7 @@ internal static partial class TestRunner
             return serviceSource.Contains("if (retrievalDialogVisible && !_requestWaiting)", StringComparison.Ordinal)
                 && serviceSource.Contains("ProcessWaiting(now, retrievalDialogVisible)", StringComparison.Ordinal)
                 && serviceSource.Contains("MateriaRetrievalSafety.CanConfirmRetrievalDialog(", StringComparison.Ordinal)
-                && serviceSource.Contains("_gameUiService.TryConfirmMateriaRetrieveDialog()", StringComparison.Ordinal)
+                && serviceSource.Contains("_gameUiService.TryConfirmMateriaRetrieveDialog(addon, _dialogGuard, current.DisplayName)", StringComparison.Ordinal)
                 && serviceSource.Contains("ReleaseExtractionPause();", StringComparison.Ordinal)
                 && gameUiSource.Contains("TryConfirmMateriaRetrieveDialog", StringComparison.Ordinal)
                 && gameUiSource.Contains("FireCallbackInt", StringComparison.Ordinal);

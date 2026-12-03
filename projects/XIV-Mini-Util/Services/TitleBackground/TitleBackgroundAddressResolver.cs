@@ -14,14 +14,14 @@ internal sealed class TitleBackgroundAddressResolver
     public nint CalculateCameraCurveLowAndHighPoint { get; private set; }
     public string LastError { get; private set; } = string.Empty;
 
-    public bool Resolve(ISigScanner scanner, Configuration configuration)
+    public bool Resolve(ISigScanner scanner)
     {
         // Dalamud's text scanner resolves an initial E8/E9 rel32 to its function address.
         // Do not look for arbitrary calls inside the resolved function.
-        CreateScene = ResolveText(scanner, configuration.TitleBackgroundCreateSceneSignature, TitleBackgroundKnownSignatures.CreateScene);
-        LobbyUpdate = ResolveText(scanner, configuration.TitleBackgroundLobbyUpdateSignature, TitleBackgroundKnownSignatures.LobbyUpdate);
-        LoadLobbyScene = ResolveText(scanner, configuration.TitleBackgroundLoadLobbySceneSignature, TitleBackgroundKnownSignatures.LoadLobbyScene);
-        var mapSignature = UseKnown(configuration.TitleBackgroundLobbyCurrentMapSignature, TitleBackgroundKnownSignatures.LobbyCurrentMap);
+        CreateScene = ResolveText(scanner, TitleBackgroundKnownSignatures.CreateScene);
+        LobbyUpdate = ResolveText(scanner, TitleBackgroundKnownSignatures.LobbyUpdate);
+        LoadLobbyScene = ResolveText(scanner, TitleBackgroundKnownSignatures.LoadLobbyScene);
+        var mapSignature = TitleBackgroundKnownSignatures.LobbyCurrentMap;
         var dataStart = scanner.Module.BaseAddress + scanner.DataSectionOffset;
         LobbyCurrentMap = scanner.TryGetStaticAddressFromSig(mapSignature, out var map)
             && map >= dataStart && map - dataStart <= scanner.DataSectionSize - sizeof(short) ? map : 0;
@@ -34,20 +34,30 @@ internal sealed class TitleBackgroundAddressResolver
         if (LastError.Length != 0)
             return false;
 
-        UpdateLobbyUIStage = ResolveText(scanner, AgentLobby.Addresses.UpdateLobbyUIStage.String, string.Empty);
-        SetCameraCurveMidPoint = ResolveText(scanner, configuration.TitleBackgroundSetCameraCurveMidPointSignature,
-            TitleBackgroundKnownSignatures.SetCameraCurveMidPoint);
-        CalculateCameraCurveLowAndHighPoint = ResolveText(scanner, configuration.TitleBackgroundCalculateCameraCurveLowAndHighPointSignature,
-            TitleBackgroundKnownSignatures.CalculateCameraCurveLowAndHighPoint);
+        UpdateLobbyUIStage = ResolveText(scanner, AgentLobby.Addresses.UpdateLobbyUIStage.String);
+        SetCameraCurveMidPoint = ResolveText(scanner, TitleBackgroundKnownSignatures.SetCameraCurveMidPoint);
+        CalculateCameraCurveLowAndHighPoint = ResolveText(scanner, TitleBackgroundKnownSignatures.CalculateCameraCurveLowAndHighPoint);
+        if (HasDuplicateAddresses(CreateScene, LobbyUpdate, LoadLobbyScene, LobbyCurrentMap,
+                UpdateLobbyUIStage, SetCameraCurveMidPoint, CalculateCameraCurveLowAndHighPoint))
+        {
+            LastError = "Duplicate title background addresses";
+            return false;
+        }
         return true;
     }
 
-    private static string UseKnown(string? configured, string known)
-        => string.IsNullOrWhiteSpace(configured) ? known : configured.Trim();
-
-    private static nint ResolveText(ISigScanner scanner, string? configured, string known)
+    internal static bool HasDuplicateAddresses(params ReadOnlySpan<nint> addresses)
     {
-        var signature = UseKnown(configured, known);
+        for (var i = 1; i < addresses.Length; i++)
+        {
+            if (addresses[i] != 0 && addresses[..i].Contains(addresses[i]))
+                return true;
+        }
+        return false;
+    }
+
+    private static nint ResolveText(ISigScanner scanner, string signature)
+    {
         if (signature.Length == 0 || !scanner.TryScanText(signature, out var address))
             return 0;
 

@@ -47,7 +47,7 @@ public sealed unsafe partial class TitleScreenBackgroundService
     {
         if (!_fruFocus.Pending || !_placement.Confirmed || Volatile.Read(ref _selectionChanged) != 0
             || !_configuration.TitleBackgroundCharaSelectPlacementEnabled
-            || _configuration.TitleBackgroundCharaSelectPlacementCandidateId != scene.Candidate.Id
+            || _configuration.TitleBackgroundCharaSelectActivePlacementCandidateId != scene.Candidate.Id
             || !CanWriteScene(scene)
             || !TitleBackgroundCharaSelectStaticAnchorLogic.TryAuthorize(scene, out _)
             || !_charaSelectService.TryResolveCurrentCharaSelectActor(out var actor) || !actor.Valid

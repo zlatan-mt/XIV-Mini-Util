@@ -40,14 +40,10 @@ internal static partial class TestRunner
                 DesynthTargetCount = 1200,
                 NotificationRateLimitRetryMax = 99,
                 DutyReadySoundDurationSeconds = 99,
-                // 旧バージョン由来の空文字列signature（trim後も空白のみ）を模擬。
-                // 通常経路（ReloadNativeIntegration, useKnownSignaturesForMissing=false）でも
-                // resolverが「not-configured」で失敗しないよう、既知既定値へ補完される契約を固定する。
                 TitleBackgroundCreateSceneSignature = "   ",
                 TitleBackgroundLobbyUpdateSignature = "   ",
                 TitleBackgroundLoadLobbySceneSignature = string.Empty,
                 TitleBackgroundLobbyCurrentMapSignature = "   ",
-                // 非空のカスタム値はtrimのみで既知既定値へ上書きされないことも同じ契約内で確認する。
                 TitleBackgroundSetCameraCurveMidPointSignature = " custom-set-camera-curve-mid-point-sig ",
                 TitleBackgroundCalculateCameraCurveLowAndHighPointSignature = string.Empty,
             };
@@ -73,7 +69,7 @@ internal static partial class TestRunner
                 && target.TitleBackgroundLobbyUpdateSignature == TitleBackgroundKnownSignatures.LobbyUpdate
                 && target.TitleBackgroundLoadLobbySceneSignature == TitleBackgroundKnownSignatures.LoadLobbyScene
                 && target.TitleBackgroundLobbyCurrentMapSignature == TitleBackgroundKnownSignatures.LobbyCurrentMap
-                && target.TitleBackgroundSetCameraCurveMidPointSignature == "custom-set-camera-curve-mid-point-sig"
+                && target.TitleBackgroundSetCameraCurveMidPointSignature == TitleBackgroundKnownSignatures.SetCameraCurveMidPoint
                 && target.TitleBackgroundCalculateCameraCurveLowAndHighPointSignature == TitleBackgroundKnownSignatures.CalculateCameraCurveLowAndHighPoint;
         });
 

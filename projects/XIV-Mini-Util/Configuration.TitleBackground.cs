@@ -5,12 +5,18 @@ namespace XivMiniUtil;
 
 public sealed partial class Configuration
 {
+    // v0.4.4 used the same configuration version, so the old key identifies the legacy mode.
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public LegacyTitleBackgroundRuntimeMode? TitleBackgroundRuntimeMode { get; set; }
+
     public bool TitleBackgroundOverrideEnabled { get; set; } = false;
     public string TitleBackgroundCharacterSelectOverrideCandidateId { get; set; } = string.Empty;
     public bool TitleBackgroundEnvironmentNoonEnabled { get; set; } = true;
     public bool TitleBackgroundEnvironmentClearSkyEnabled { get; set; } = true;
     public bool TitleBackgroundCharaSelectPlacementEnabled { get; set; } = false;
     public string TitleBackgroundCharaSelectPlacementCandidateId { get; set; } = string.Empty;
+    public string TitleBackgroundCharaSelectActivePlacementCandidateId { get; set; } = string.Empty;
     public bool TitleBackgroundCharaSelectPlacementPositionCaptured { get; set; } = false;
     public float TitleBackgroundCharaSelectPlacementPositionX { get; set; } = 0f;
     public float TitleBackgroundCharaSelectPlacementPositionY { get; set; } = 0f;
@@ -65,14 +71,23 @@ public sealed partial class Configuration
         TitleBackgroundCharaSelectFacingCalibrationOffset = 0;
     }
 
+    internal void RestoreTitleBackground(Action<Configuration> restore)
+    {
+        var staged = (Configuration)MemberwiseClone();
+        restore(staged);
+        ApplyTitleBackgroundFrom(staged);
+    }
+
     private void ApplyTitleBackgroundFrom(Configuration source)
     {
+        TitleBackgroundRuntimeMode = source.TitleBackgroundRuntimeMode;
         TitleBackgroundOverrideEnabled = source.TitleBackgroundOverrideEnabled;
         TitleBackgroundCharacterSelectOverrideCandidateId = source.TitleBackgroundCharacterSelectOverrideCandidateId;
         TitleBackgroundEnvironmentNoonEnabled = source.TitleBackgroundEnvironmentNoonEnabled;
         TitleBackgroundEnvironmentClearSkyEnabled = source.TitleBackgroundEnvironmentClearSkyEnabled;
         TitleBackgroundCharaSelectPlacementEnabled = source.TitleBackgroundCharaSelectPlacementEnabled;
         TitleBackgroundCharaSelectPlacementCandidateId = source.TitleBackgroundCharaSelectPlacementCandidateId;
+        TitleBackgroundCharaSelectActivePlacementCandidateId = source.TitleBackgroundCharaSelectActivePlacementCandidateId;
         TitleBackgroundCharaSelectPlacementPositionCaptured = source.TitleBackgroundCharaSelectPlacementPositionCaptured;
         TitleBackgroundCharaSelectPlacementPositionX = source.TitleBackgroundCharaSelectPlacementPositionX;
         TitleBackgroundCharaSelectPlacementPositionY = source.TitleBackgroundCharaSelectPlacementPositionY;
@@ -100,17 +115,23 @@ public sealed partial class Configuration
         TitleBackgroundCharaSelectFacingCalibrationCaptured = source.TitleBackgroundCharaSelectFacingCalibrationCaptured;
         TitleBackgroundCharaSelectFacingCalibrationCandidateId = source.TitleBackgroundCharaSelectFacingCalibrationCandidateId;
         TitleBackgroundCharaSelectFacingCalibrationOffset = source.TitleBackgroundCharaSelectFacingCalibrationOffset;
-        TitleBackgroundCreateSceneSignature = source.TitleBackgroundCreateSceneSignature;
-        TitleBackgroundLobbyUpdateSignature = source.TitleBackgroundLobbyUpdateSignature;
-        TitleBackgroundLoadLobbySceneSignature = source.TitleBackgroundLoadLobbySceneSignature;
-        TitleBackgroundLobbyCurrentMapSignature = source.TitleBackgroundLobbyCurrentMapSignature;
-        TitleBackgroundSetCameraCurveMidPointSignature = source.TitleBackgroundSetCameraCurveMidPointSignature;
-        TitleBackgroundCalculateCameraCurveLowAndHighPointSignature = source.TitleBackgroundCalculateCameraCurveLowAndHighPointSignature;
     }
 
     private bool NormalizeTitleBackgroundSettings()
     {
         var changed = false;
+        if (TitleBackgroundRuntimeMode is { } legacyMode)
+        {
+            if (legacyMode is not (LegacyTitleBackgroundRuntimeMode.CharaSelectOnly
+                or LegacyTitleBackgroundRuntimeMode.TitleAndCharaSelect))
+            {
+                TitleBackgroundOverrideEnabled = false;
+                TitleBackgroundCharaSelectPlacementEnabled = false;
+            }
+            TitleBackgroundRuntimeMode = null;
+            changed = true;
+        }
+
         var candidateId = TitleBackgroundCharacterSelectOverrideCandidateRegistry.NormalizeId(
             TitleBackgroundCharacterSelectOverrideCandidateId);
         if (TitleBackgroundCharacterSelectOverrideCandidateId != candidateId)
@@ -128,6 +149,16 @@ public sealed partial class Configuration
         if (TitleBackgroundCharaSelectPlacementCandidateId != placementId)
         {
             TitleBackgroundCharaSelectPlacementCandidateId = placementId;
+            changed = true;
+        }
+
+        var activePlacementId = TitleBackgroundCharacterSelectOverrideCandidateRegistry.NormalizeId(
+            TitleBackgroundCharaSelectActivePlacementCandidateId);
+        if (activePlacementId.Length == 0 && TitleBackgroundCharaSelectPlacementEnabled)
+            activePlacementId = placementId;
+        if (TitleBackgroundCharaSelectActivePlacementCandidateId != activePlacementId)
+        {
+            TitleBackgroundCharaSelectActivePlacementCandidateId = activePlacementId;
             changed = true;
         }
 
@@ -149,7 +180,7 @@ public sealed partial class Configuration
 
         var position = new Vector3(TitleBackgroundCharaSelectPlacementPositionX,
             TitleBackgroundCharaSelectPlacementPositionY, TitleBackgroundCharaSelectPlacementPositionZ);
-        if (!new TitleBackgroundPlacementPose(position, TitleBackgroundCharaSelectPlacementRotation).IsFinite)
+        if (!new TitleBackgroundPlacementPose(position, TitleBackgroundCharaSelectPlacementRotation).IsWithinWriteBounds)
         {
             TitleBackgroundCharaSelectPlacementPositionCaptured = false;
             TitleBackgroundCharaSelectPlacementPositionX = 0f;
@@ -211,11 +242,21 @@ public sealed partial class Configuration
 
     private static bool NormalizeSignature(string? value, string known, Action<string> assign)
     {
-        var normalized = string.IsNullOrWhiteSpace(value) ? known : value.Trim();
-        if (value == normalized)
+        if (value == known)
             return false;
 
-        assign(normalized);
+        assign(known);
         return true;
     }
+}
+
+[System.Text.Json.Serialization.JsonConverter(
+    typeof(System.Text.Json.Serialization.JsonStringEnumConverter<LegacyTitleBackgroundRuntimeMode>))]
+public enum LegacyTitleBackgroundRuntimeMode
+{
+    Disabled = 0,
+    ResolveOnly = 1,
+    CharaSelectOnly = 2,
+    TitleAndCharaSelect = 3,
+    HookProbe = 4,
 }

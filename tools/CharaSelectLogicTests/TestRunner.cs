@@ -9,6 +9,9 @@ internal static partial class TestRunner
     {
         var tests = new List<LogicTestCase>();
         AddConfigurationTests(tests);
+        AddBatchATests(tests);
+        AddBatchBTests(tests);
+        AddBatchCTests(tests);
         AddCharaSelectTests(tests);
         AddTitleBackgroundSafetyTests(tests);
         AddTitleBackgroundUiContractTests(tests);
