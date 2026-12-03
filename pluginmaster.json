@@ -28,6 +28,6 @@
     "DownloadLinkUpdate": "https://github.com/zlatan-mt/XIV-Mini-Util/releases/download/v0.5.0/XivMiniUtil.zip",
     "DownloadLinkTesting": "https://github.com/zlatan-mt/XIV-Mini-Util/releases/download/v0.5.0/XivMiniUtil.zip",
     "Changelog": "0.5.0: キャラ選択画面で機能OFF時にも音声ロードが反復され爆音・無音化する不具合を根治。潜水艦データ保全、分解・マテリアの対象照合、OFF時負荷削減、検索・相場・通知の不具合修正と大規模スリム化を実施。",
-    "LastUpdate": 1796297350
+    "LastUpdate": 1796308236
   }
 ]
