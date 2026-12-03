@@ -18,26 +18,7 @@ internal delegate void LoadLobbySceneDelegate(GameLobbyType mapId);
 internal delegate void LobbySceneLoadedDelegate(nint thisPtr);
 
 [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-// UNVERIFIED ABI - DO NOT ENABLE BY DEFAULT. Phase 1 does not create this hook.
-internal unsafe delegate nint LobbyCameraFixOnDelegate(nint self, float* cameraPos, float* focusPos, float fovY);
-
-[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-internal unsafe delegate float CalculateLobbyCameraLookAtYDelegate(
-    nint self,
-    float distance,
-    CurvePoint* lowPoint,
-    CurvePoint* midPoint,
-    CurvePoint* highPoint);
-
-[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
 internal delegate void SetCameraCurveMidPointDelegate(nint self, float value);
 
 [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
 internal delegate void CalculateCameraCurveLowAndHighPointDelegate(nint self, float value);
-
-[StructLayout(LayoutKind.Sequential)]
-internal struct CurvePoint
-{
-    public float X;
-    public float Y;
-}

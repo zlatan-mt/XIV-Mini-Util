@@ -2,23 +2,35 @@
 // Description: AddonLifecycleからアドオンのロード/可視状態を追跡する
 // Reason: 精選の調査ログでUI状態を確定させるため
 using Dalamud.Game.Addon.Lifecycle;
-using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Component.GUI;
 
 namespace XivMiniUtil.Services.Common;
 
 public sealed class AddonStateTracker : IDisposable
 {
+    private static readonly AddonEvent[] TrackedEvents =
+    [
+        AddonEvent.PreSetup,
+        AddonEvent.PostSetup,
+        AddonEvent.PreShow,
+        AddonEvent.PreUpdate,
+        AddonEvent.PreDraw,
+        AddonEvent.PreHide,
+        AddonEvent.PreFinalize,
+    ];
+
     private readonly IAddonLifecycle _addonLifecycle;
     private readonly IPluginLog _pluginLog;
     private readonly Dictionary<string, AddonState> _states = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, AddonHandlers> _handlers = new(StringComparer.Ordinal);
-    private readonly TimeSpan _visibleGrace = TimeSpan.FromSeconds(1);
+    private readonly Dictionary<string, IAddonLifecycle.AddonEventDelegate> _handlers = new(StringComparer.Ordinal);
+    private readonly IGameGui _gameGui;
 
-    public AddonStateTracker(IAddonLifecycle addonLifecycle, IPluginLog pluginLog)
+    public AddonStateTracker(IAddonLifecycle addonLifecycle, IPluginLog pluginLog, IGameGui gameGui)
     {
         _addonLifecycle = addonLifecycle;
         _pluginLog = pluginLog;
+        _gameGui = gameGui;
     }
 
     public void Register(string addonName)
@@ -30,40 +42,40 @@ public sealed class AddonStateTracker : IDisposable
 
         _states[addonName] = new AddonState();
 
-        var handlers = new AddonHandlers(
-            (evt, args) => OnAddonEvent(addonName, evt),
-            (evt, args) => OnAddonEvent(addonName, evt),
-            (evt, args) => OnAddonEvent(addonName, evt));
-        _handlers[addonName] = handlers;
-
-        var addonNames = new[] { addonName };
-        _addonLifecycle.RegisterListener(AddonEvent.PreUpdate, addonNames, handlers.PreUpdate);
-        _addonLifecycle.RegisterListener(AddonEvent.PreDraw, addonNames, handlers.PreDraw);
-        _addonLifecycle.RegisterListener(AddonEvent.PreFinalize, addonNames, handlers.PreFinalize);
+        IAddonLifecycle.AddonEventDelegate handler = (evt, args) => OnAddonEvent(addonName, evt, args.Addon);
+        _handlers[addonName] = handler;
+        string[] addonNames = [addonName];
+        foreach (var addonEvent in TrackedEvents)
+        {
+            _addonLifecycle.RegisterListener(addonEvent, addonNames, handler);
+        }
     }
 
-    public AddonStateSnapshot GetSnapshot(string addonName, DateTime now)
+    internal int GetCloseVersion(string addonName) => _states.GetValueOrDefault(addonName)?.CloseVersion ?? 0;
+
+    internal int GetOpenVersion(string addonName) => _states.GetValueOrDefault(addonName)?.OpenVersion ?? 0;
+
+    public unsafe AddonStateSnapshot GetSnapshot(string addonName)
     {
         if (!_states.TryGetValue(addonName, out var state))
         {
             return new AddonStateSnapshot(false, false, null, null);
         }
 
-        var loaded = state.IsLoaded;
-        var visible = loaded && state.LastPreDrawAt.HasValue && now - state.LastPreDrawAt.Value <= _visibleGrace;
+        var addon = (AtkUnitBase*)(nint)_gameGui.GetAddonByName(addonName, 1);
+        var loaded = addon != null && (nint)addon != state.FinalizedAddress;
+        var visible = loaded && !state.IsHidden && addon->IsVisible;
         return new AddonStateSnapshot(loaded, visible, state.LastPreUpdateAt, state.LastPreDrawAt);
     }
 
     public void Dispose()
     {
-        foreach (var addonName in _states.Keys)
+        foreach (var (addonName, handler) in _handlers)
         {
-            if (_handlers.TryGetValue(addonName, out var handlers))
+            string[] addonNames = [addonName];
+            foreach (var addonEvent in TrackedEvents)
             {
-                var addonNames = new[] { addonName };
-                _addonLifecycle.UnregisterListener(AddonEvent.PreUpdate, addonNames, handlers.PreUpdate);
-                _addonLifecycle.UnregisterListener(AddonEvent.PreDraw, addonNames, handlers.PreDraw);
-                _addonLifecycle.UnregisterListener(AddonEvent.PreFinalize, addonNames, handlers.PreFinalize);
+                _addonLifecycle.UnregisterListener(addonEvent, addonNames, handler);
             }
         }
 
@@ -71,7 +83,7 @@ public sealed class AddonStateTracker : IDisposable
         _handlers.Clear();
     }
 
-    private void OnAddonEvent(string addonName, AddonEvent addonEvent)
+    private void OnAddonEvent(string addonName, AddonEvent addonEvent, nint address)
     {
         if (!_states.TryGetValue(addonName, out var state))
         {
@@ -83,6 +95,18 @@ public sealed class AddonStateTracker : IDisposable
 
         switch (addonEvent)
         {
+            case AddonEvent.PreSetup:
+                state.FinalizedAddress = 0;
+                state.IsHidden = false;
+                break;
+            case AddonEvent.PostSetup:
+            case AddonEvent.PreShow:
+                state.FinalizedAddress = 0;
+                state.IsHidden = false;
+                state.OpenVersion++;
+                changed = !state.IsLoaded;
+                state.IsLoaded = true;
+                break;
             case AddonEvent.PreUpdate:
                 if (!state.IsLoaded)
                 {
@@ -93,16 +117,21 @@ public sealed class AddonStateTracker : IDisposable
                 state.LastPreUpdateAt = now;
                 break;
             case AddonEvent.PreDraw:
-                state.LastPreDrawAt = now;
+                if (!state.IsHidden) state.LastPreDrawAt = now;
+                break;
+            case AddonEvent.PreHide:
+                state.IsHidden = true;
+                state.CloseVersion++;
+                state.LastPreDrawAt = null;
                 break;
             case AddonEvent.PreFinalize:
-                if (state.IsLoaded)
-                {
-                    state.IsLoaded = false;
-                    state.LastPreUpdateAt = null;
-                    state.LastPreDrawAt = null;
-                    changed = true;
-                }
+                state.FinalizedAddress = address;
+                state.IsHidden = true;
+                state.CloseVersion++;
+                changed = state.IsLoaded;
+                state.IsLoaded = false;
+                state.LastPreUpdateAt = null;
+                state.LastPreDrawAt = null;
 
                 break;
         }
@@ -116,16 +145,15 @@ public sealed class AddonStateTracker : IDisposable
     private sealed class AddonState
     {
         public bool IsLoaded { get; set; }
+        public bool IsHidden { get; set; }
+        public int CloseVersion { get; set; }
+        public int OpenVersion { get; set; }
+        public nint FinalizedAddress { get; set; }
         public DateTime? LastPreUpdateAt { get; set; }
         public DateTime? LastPreDrawAt { get; set; }
     }
 
-    private sealed record AddonHandlers(
-        IAddonLifecycle.AddonEventDelegate PreUpdate,
-        IAddonLifecycle.AddonEventDelegate PreDraw,
-        IAddonLifecycle.AddonEventDelegate PreFinalize);
-
-    public sealed record AddonStateSnapshot(
+    public readonly record struct AddonStateSnapshot(
         bool Loaded,
         bool Visible,
         DateTime? LastPreUpdateAt,

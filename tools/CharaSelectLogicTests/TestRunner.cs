@@ -7,13 +7,14 @@ internal static partial class TestRunner
 {
     public static int Run()
     {
-        var tests = new List<LogicTestCase>(444);
+        var tests = new List<LogicTestCase>();
         AddConfigurationTests(tests);
+        AddBatchATests(tests);
+        AddBatchBTests(tests);
+        AddBatchCTests(tests);
         AddCharaSelectTests(tests);
-        AddTitleBackgroundQuickCheckTests(tests);
         AddTitleBackgroundSafetyTests(tests);
         AddTitleBackgroundUiContractTests(tests);
-        AddTitleBackgroundColdStartDiagnosticTests(tests);
         AddShopTests(tests);
         AddSubmarineTests(tests);
         AddMateriaRetrievalTests(tests);
@@ -24,6 +25,6 @@ internal static partial class TestRunner
             context.Run(test);
         }
 
-        return context.Complete();
+        return context.Complete(tests.Count);
     }
 }

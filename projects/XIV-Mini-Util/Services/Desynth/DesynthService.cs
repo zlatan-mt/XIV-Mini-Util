@@ -2,62 +2,77 @@
 // Description: 分解対象アイテムを順次処理する
 // Reason: 分解の安全性とジョブ条件をサービス層で担保するため
 // RELEVANT FILES: projects/XIV-Mini-Util/Services/InventoryService.cs, projects/XIV-Mini-Util/Services/JobService.cs, projects/XIV-Mini-Util/Windows/MainWindow.cs
+using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
-using XivMiniUtil;
 using XivMiniUtil.Services.Common;
 
 namespace XivMiniUtil.Services.Desynth;
 
 public sealed class DesynthService : IDisposable
 {
+    private const long ActionTimeout = 5_000;
+    private const long ResultTimeout = 10_000;
+    private const long ActionInterval = 1_000;
+
     private readonly IFramework _framework;
+    private readonly ICondition _condition;
+    private readonly IClientState _clientState;
     private readonly IPluginLog _pluginLog;
     private readonly InventoryService _inventoryService;
     private readonly JobService _jobService;
     private readonly GameUiService _gameUiService;
     private readonly Configuration _configuration;
+    private readonly AddonStateTracker _addonStateTracker;
+    private readonly Queue<DesynthTarget> _pendingItems = new();
+    private readonly List<string> _errors = new();
 
-    private readonly TimeSpan _cooldownInterval = TimeSpan.FromSeconds(1);
-    private readonly TimeSpan _confirmCooldownInterval = TimeSpan.FromSeconds(2);
-    private readonly TimeSpan _dialogOpenTimeout = TimeSpan.FromSeconds(5);
-    private readonly TimeSpan _resultOpenTimeout = TimeSpan.FromSeconds(10);
-
-    private DateTime _nextActionAt = DateTime.UtcNow;
-    private DateTime _dialogExpectedBy = DateTime.MinValue;
-    private DateTime _resultExpectedBy = DateTime.MinValue;
-    private Queue<InventoryItemInfo> _pendingItems = new();
+    private TaskCompletionSource<DesynthResult>? _completionSource;
     private InventoryItemInfo? _currentItem;
     private int _currentItemRemaining;
-    private int _activeMinLevel;
-    private int _activeMaxLevel;
-    private bool _resultObserved;
-    private TaskCompletionSource<DesynthResult>? _completionSource;
-    private List<string> _errors = new();
+    private int _dialogCloseVersion;
     private int _processedCount;
-    private int _skippedCount;
-    private int _remainingTargetCount;
-    private DesynthState _state = DesynthState.Idle;
+    private long _plannedQuantity;
+    private int _resultOpenVersion;
+    private int _autoResultOpenVersion;
+    private bool _disposed;
+    private long _nextActionAt;
+    private long _deadline;
+    private DesynthState _state;
 
     public DesynthService(
         IFramework framework,
+        ICondition condition,
+        IClientState clientState,
         IPluginLog pluginLog,
         InventoryService inventoryService,
         JobService jobService,
         GameUiService gameUiService,
-        Configuration configuration)
+        Configuration configuration,
+        AddonStateTracker addonStateTracker)
     {
         _framework = framework;
+        _condition = condition;
+        _clientState = clientState;
         _pluginLog = pluginLog;
         _inventoryService = inventoryService;
         _jobService = jobService;
         _gameUiService = gameUiService;
         _configuration = configuration;
+        _addonStateTracker = addonStateTracker;
+        _addonStateTracker.Register(GameUiConstants.SalvageDialogAddonName);
+        _addonStateTracker.Register(GameUiConstants.SalvageResultAddonName);
+        _addonStateTracker.Register(GameUiConstants.SalvageAutoDialogAddonName);
 
         _framework.Update += OnFrameworkUpdate;
+        _clientState.Logout += OnLogout;
     }
 
-    public bool IsProcessing { get; private set; }
+    public bool IsProcessing => _completionSource != null;
 
+    internal int PreviewVersion { get; private set; }
+
+    private bool CanOperate => !_disposed && _configuration.DesynthFeatureEnabled
+        && Enum.IsDefined(_configuration.DesynthTargetMode) && _inventoryService.IsPlayerLoggedIn && !_condition[ConditionFlag.BetweenAreas];
 
     public Task<DesynthResult> StartDesynthAsync(DesynthOptions options)
     {
@@ -66,9 +81,9 @@ public sealed class DesynthService : IDisposable
             return Task.FromResult(new DesynthResult(0, 0, ["既に分解処理中です。"]));
         }
 
-        if (!_inventoryService.IsPlayerLoggedIn)
+        if (!CanOperate || options.PreviewVersion != PreviewVersion)
         {
-            return Task.FromResult(new DesynthResult(0, 0, ["ログイン状態ではありません。"]));
+            return Task.FromResult(new DesynthResult(0, 0, ["現在の状態では分解を開始できません。"]));
         }
 
         if (!_jobService.CheckJobCondition(_configuration.DesynthJobCondition))
@@ -76,47 +91,51 @@ public sealed class DesynthService : IDisposable
             return Task.FromResult(new DesynthResult(0, 0, ["ジョブ条件を満たしていません。"]));
         }
 
-        _processedCount = 0;
-        _skippedCount = 0;
-        _errors = new List<string>();
-        _remainingTargetCount = options.TargetMode == DesynthTargetMode.Count
-            ? Math.Clamp(options.TargetCount, 1, 999)
-            : int.MaxValue;
-        _activeMinLevel = options.MinLevel;
-        _activeMaxLevel = options.MaxLevel;
-
-        var items = _inventoryService.GetDesynthableItems(options.MinLevel, options.MaxLevel).ToList();
-        if (items.Count == 0)
+        if (options.Targets.Count == 0)
         {
             return Task.FromResult(new DesynthResult(0, 0, ["分解対象がありません。"]));
         }
 
-        _pendingItems = new Queue<InventoryItemInfo>(items);
+        var plannedQuantity = options.Targets.Sum(target => (long)target.Quantity);
+        if (options.Targets.Any(target => target.Quantity <= 0 || target.Quantity > target.Item.Quantity)
+            || ExceedsCurrentCount(plannedQuantity))
+        {
+            return Task.FromResult(new DesynthResult(0, 0, ["分解対象の個数が現在の上限と一致しません。"]));
+        }
 
-        _completionSource = new TaskCompletionSource<DesynthResult>();
-        IsProcessing = true;
-        _state = DesynthState.Selecting;
-        _currentItem = null;
-        _currentItemRemaining = 0;
-        _nextActionAt = DateTime.UtcNow;
+        _plannedQuantity = plannedQuantity;
+        foreach (var target in options.Targets)
+        {
+            _pendingItems.Enqueue(target);
+        }
 
+        _errors.Clear();
+        _processedCount = 0;
+        _completionSource = new TaskCompletionSource<DesynthResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        BeginSelecting(Environment.TickCount64);
         return _completionSource.Task;
     }
 
-    public void Stop()
+    public void SyncFromConfiguration()
     {
-        if (!IsProcessing)
-        {
-            return;
-        }
-
-        _errors.Add("ユーザー操作で分解を停止しました。");
-        FinishProcessing();
+        PreviewVersion++;
+        FinishProcessing("設定がインポートされたため分解を停止しました。");
     }
+
+    public void Stop() => FinishProcessing("ユーザー操作で分解を停止しました。");
 
     public void Dispose()
     {
+        _disposed = true;
         _framework.Update -= OnFrameworkUpdate;
+        _clientState.Logout -= OnLogout;
+        FinishProcessing("プラグインが終了したため停止しました。");
+    }
+
+    private void OnLogout(int type, int code)
+    {
+        PreviewVersion++;
+        FinishProcessing("ログアウトしたため分解を停止しました。");
     }
 
     private void OnFrameworkUpdate(IFramework framework)
@@ -126,304 +145,213 @@ public sealed class DesynthService : IDisposable
             return;
         }
 
-        if (DateTime.UtcNow < _nextActionAt)
+        if (!CanOperate)
         {
+            FinishProcessing("ログイン状態、エリア移動、または設定の変更により分解を停止しました。");
             return;
         }
 
-        switch (_state)
+        if (_state != DesynthState.WaitingForResult
+            && (ExceedsCurrentCount(_plannedQuantity) || !_jobService.CheckJobCondition(_configuration.DesynthJobCondition)))
         {
-            case DesynthState.Selecting:
-                ProcessSelecting();
-                break;
-            case DesynthState.WaitingForDialog:
-                ProcessWaitingForDialog();
-                break;
-            case DesynthState.Confirming:
-                ProcessConfirming();
-                break;
-            case DesynthState.WaitingForResult:
-                ProcessWaitingForResult();
-                break;
-            case DesynthState.Idle:
-                FinishProcessing();
-                break;
-        }
-    }
-
-    private void ProcessSelecting()
-    {
-        if (_remainingTargetCount <= 0)
-        {
-            _state = DesynthState.Idle;
+            FinishProcessing("現在のジョブまたは個数指定が分解条件を満たさないため停止しました。");
             return;
         }
 
-        if (_gameUiService.IsAddonVisible(GameUiConstants.SalvageDialogAddonName))
-        {
-            _errors.Add("分解確認ダイアログが想定外に残っているため停止しました。");
-            _pluginLog.Warning("分解確認ダイアログが想定外に残っているため、自動分解を停止します。");
-            _state = DesynthState.Idle;
-            return;
-        }
-
-        if (_currentItem != null && _currentItemRemaining > 0)
-        {
-            if (!TryRefreshCurrentDesynthItem())
-            {
-                _skippedCount++;
-                _errors.Add($"対象がなくなったためスキップ: {_currentItem.Name}");
-                _currentItem = null;
-                _currentItemRemaining = 0;
-                _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-                return;
-            }
-
-            SelectItemForDesynth(_currentItem);
-            return;
-        }
-
-        if (_pendingItems.Count == 0)
-        {
-            _state = DesynthState.Idle;
-            return;
-        }
-
-        if (!_gameUiService.IsAddonVisible(GameUiConstants.SalvageItemSelectorAddonName))
-        {
-            if (_gameUiService.TryOpenSalvageItemSelector())
-            {
-                _pluginLog.Information("分解アイテム選択ウィンドウを開きました。");
-                _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-                return;
-            }
-
-            _pluginLog.Warning("分解アイテム選択ウィンドウが開いていません。");
-            _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-            return;
-        }
-
-        var item = _pendingItems.Dequeue();
-        if (!TryGetAvailableDesynthItem(item, out var currentItem))
-        {
-            _skippedCount++;
-            _errors.Add($"対象外または消失のためスキップ: {item.Name}");
-            _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-            return;
-        }
-
-        _currentItemRemaining = currentItem.Quantity;
-        SelectItemForDesynth(currentItem);
-    }
-
-    private void SelectItemForDesynth(InventoryItemInfo item)
-    {
-        if (!TryGetAvailableDesynthItem(item, out var currentItem))
-        {
-            _pluginLog.Warning($"分解対象が現在のインベントリにありません: {item.Name}");
-            _skippedCount++;
-            _errors.Add($"対象消失: {item.Name}");
-            _currentItem = null;
-            _currentItemRemaining = 0;
-            _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-            return;
-        }
-
-        if (_gameUiService.TrySelectSalvageItem(currentItem))
-        {
-            _pluginLog.Information($"分解アイテムを選択: {currentItem.Name}");
-            _currentItem = currentItem;
-            _currentItemRemaining = Math.Min(_currentItemRemaining, currentItem.Quantity);
-            _state = DesynthState.WaitingForDialog;
-            _dialogExpectedBy = DateTime.UtcNow.Add(_dialogOpenTimeout);
-            _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-        }
-        else
-        {
-            _pluginLog.Warning($"分解アイテムの選択に失敗: {item.Name}");
-            _skippedCount++;
-            _errors.Add($"選択失敗: {item.Name}");
-            _currentItem = null;
-            _currentItemRemaining = 0;
-            _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-        }
-    }
-
-    private void ProcessWaitingForDialog()
-    {
-        if (_gameUiService.IsAddonVisible(GameUiConstants.SalvageDialogAddonName))
-        {
-            _state = DesynthState.Confirming;
-            return;
-        }
-
-        if (DateTime.UtcNow >= _dialogExpectedBy)
-        {
-            _skippedCount++;
-            _errors.Add($"確認ダイアログ未表示のためスキップ: {_currentItem?.Name ?? "不明"}");
-            _pluginLog.Warning($"分解確認ダイアログが開かないためスキップ: {_currentItem?.Name ?? "不明"}");
-            _currentItem = null;
-            _currentItemRemaining = 0;
-            _state = DesynthState.Selecting;
-            _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-            return;
-        }
-
-        _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-    }
-
-    private void ProcessConfirming()
-    {
-        if (!_gameUiService.IsAddonVisible(GameUiConstants.SalvageDialogAddonName))
-        {
-            _errors.Add($"確認前に分解ダイアログが閉じたため停止: {_currentItem?.Name ?? "不明"}");
-            _pluginLog.Warning($"確認前に分解ダイアログが閉じたため、自動分解を停止します: {_currentItem?.Name ?? "不明"}");
-            _currentItem = null;
-            _currentItemRemaining = 0;
-            _state = DesynthState.Idle;
-            return;
-        }
-
-        if (_currentItem == null || !TryRefreshCurrentDesynthItem())
-        {
-            _skippedCount++;
-            _errors.Add("分解対象が確認前に消失したためスキップしました。");
-            _pluginLog.Warning("分解対象が確認前に消失したため、確認操作を中止します。");
-            _currentItem = null;
-            _currentItemRemaining = 0;
-            _state = DesynthState.Selecting;
-            _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-            return;
-        }
-
-        if (_gameUiService.TryConfirmDesynth())
-        {
-            _processedCount++;
-            _remainingTargetCount--;
-            _currentItemRemaining = Math.Max(0, _currentItemRemaining - 1);
-            _pluginLog.Information($"分解を実行: {_currentItem?.Name ?? "不明"}");
-            _state = DesynthState.WaitingForResult;
-            _resultObserved = false;
-            _resultExpectedBy = DateTime.UtcNow.Add(_resultOpenTimeout);
-            _nextActionAt = DateTime.UtcNow.Add(_confirmCooldownInterval);
-            return;
-        }
-        else
-        {
-            _skippedCount++;
-            _errors.Add($"分解失敗: {_currentItem?.Name ?? "不明"}");
-            _pluginLog.Warning($"分解の実行に失敗: {_currentItem?.Name ?? "不明"}");
-        }
-
-        if (_remainingTargetCount <= 0)
-        {
-            _state = DesynthState.Idle;
-            return;
-        }
-
-        if (_currentItemRemaining <= 0)
-        {
-            _currentItem = null;
-        }
-
-        _state = DesynthState.Selecting;
-        _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-    }
-
-    private void ProcessWaitingForResult()
-    {
-        var now = DateTime.UtcNow;
-        if (_gameUiService.IsSalvageResultOpen())
-        {
-            _resultObserved = true;
-            _gameUiService.TryCloseSalvageResult();
-            _gameUiService.TryRefreshSalvageItemList();
-            _nextActionAt = now.Add(_cooldownInterval);
-            return;
-        }
-
+        var now = Environment.TickCount64;
         if (now < _nextActionAt)
         {
             return;
         }
 
-        if (!_resultObserved)
+        try
         {
-            if (now >= _resultExpectedBy)
+            switch (_state)
             {
-                _errors.Add($"分解結果を確認できないため停止: {_currentItem?.Name ?? "不明"}");
-                _pluginLog.Warning($"分解結果を確認できないため、自動分解を停止します: {_currentItem?.Name ?? "不明"}");
-                _state = DesynthState.Idle;
-                return;
+                case DesynthState.Selecting:
+                    SelectNext(now);
+                    break;
+                case DesynthState.WaitingForDialog:
+                    ConfirmSelection(now);
+                    break;
+                case DesynthState.WaitingForResult:
+                    CheckResult(now);
+                    break;
             }
-
-            _nextActionAt = now.Add(_cooldownInterval);
-            return;
         }
-
-        if (_remainingTargetCount <= 0)
+        catch (Exception ex)
         {
-            _state = DesynthState.Idle;
-            return;
+            _pluginLog.Error(ex, "自動分解の処理に失敗しました。");
+            FinishProcessing("分解処理中の例外により停止しました。");
         }
-
-        if (_currentItemRemaining <= 0)
-        {
-            _currentItem = null;
-        }
-
-        _state = DesynthState.Selecting;
-        _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
     }
 
-    private void FinishProcessing()
+    private void BeginSelecting(long now)
     {
-        IsProcessing = false;
-        _state = DesynthState.Idle;
-        _currentItem = null;
-        _currentItemRemaining = 0;
-        _resultObserved = false;
-        _pendingItems.Clear();
-
-        _completionSource?.TrySetResult(new DesynthResult(_processedCount, _skippedCount, _errors));
-        _completionSource = null;
+        _state = DesynthState.Selecting;
+        _nextActionAt = now;
+        _deadline = now + ActionTimeout;
     }
 
-    private bool TryRefreshCurrentDesynthItem()
+    private void SelectNext(long now)
     {
         if (_currentItem == null)
         {
-            return false;
+            if (!_pendingItems.TryDequeue(out var target))
+            {
+                FinishProcessing();
+                return;
+            }
+
+            _currentItem = target.Item;
+            _currentItemRemaining = target.Quantity;
         }
 
-        if (!TryGetAvailableDesynthItem(_currentItem, out var currentItem))
+        if (_gameUiService.IsAddonVisible(GameUiConstants.SalvageDialogAddonName) || IsResultVisible()
+            || _gameUiService.IsSalvageResultOpen())
         {
-            return false;
+            FinishProcessing("既に分解確認または結果画面が開いているため停止しました。");
+            return;
         }
 
-        _currentItem = currentItem;
-        _currentItemRemaining = Math.Min(_currentItemRemaining, currentItem.Quantity);
-        return _currentItemRemaining > 0;
+        if (!_gameUiService.IsAddonVisible(GameUiConstants.SalvageItemSelectorAddonName))
+        {
+            if (now >= _deadline)
+            {
+                FinishProcessing("分解アイテム選択画面が開かないため停止しました。");
+                return;
+            }
+
+            _gameUiService.TryOpenSalvageItemSelector();
+            _nextActionAt = now + ActionInterval;
+            return;
+        }
+
+        if (!SlotMatches(_currentItem))
+        {
+            FinishProcessing($"所持品が確認時と異なるため停止: {_currentItem.Name}");
+            return;
+        }
+
+        _dialogCloseVersion = _addonStateTracker.GetCloseVersion(GameUiConstants.SalvageDialogAddonName);
+        _state = DesynthState.WaitingForDialog;
+        _deadline = now + ActionTimeout;
+        if (!_gameUiService.TrySelectSalvageItem(_currentItem))
+        {
+            FinishProcessing("分解対象を選択できないため停止しました。");
+        }
     }
 
-    private bool TryGetAvailableDesynthItem(InventoryItemInfo item, out InventoryItemInfo currentItem)
+    private void ConfirmSelection(long now)
     {
-        if (!_inventoryService.IsSameInventoryItemAvailable(item, out currentItem))
+        if (_addonStateTracker.GetCloseVersion(GameUiConstants.SalvageDialogAddonName) != _dialogCloseVersion
+            || _currentItem == null || !SlotMatches(_currentItem))
         {
-            return false;
+            FinishProcessing("分解確認が閉じたか、対象が変化したため停止しました。");
+            return;
         }
 
-        return currentItem.CanDesynth
-            && currentItem.ItemLevel >= _activeMinLevel
-            && currentItem.ItemLevel <= _activeMaxLevel;
+        if (now >= _deadline)
+        {
+            FinishProcessing("分解確認が期限内に表示されないため停止しました。");
+            return;
+        }
+
+        if (!_gameUiService.IsAddonVisible(GameUiConstants.SalvageDialogAddonName))
+        {
+            return;
+        }
+
+        _resultOpenVersion = _addonStateTracker.GetOpenVersion(GameUiConstants.SalvageResultAddonName);
+        _autoResultOpenVersion = _addonStateTracker.GetOpenVersion(GameUiConstants.SalvageAutoDialogAddonName);
+        if (!_gameUiService.TryConfirmDesynth(_currentItem))
+        {
+            FinishProcessing("分解確認の対象または個数を照合できないため停止しました。");
+            return;
+        }
+
+        _state = DesynthState.WaitingForResult;
+        _deadline = now + ResultTimeout;
+    }
+
+    private void CheckResult(long now)
+    {
+        var resultVisible = IsResultVisible();
+        var resultObserved = resultVisible
+            || _addonStateTracker.GetOpenVersion(GameUiConstants.SalvageResultAddonName) != _resultOpenVersion
+            || _addonStateTracker.GetOpenVersion(GameUiConstants.SalvageAutoDialogAddonName) != _autoResultOpenVersion;
+        if (_currentItem == null || now >= _deadline)
+        {
+            FinishProcessing("分解結果の確認または画面の閉鎖が期限内に完了しなかったため停止しました。");
+            return;
+        }
+
+        var after = _currentItem with { Quantity = _currentItem.Quantity - 1 };
+        _inventoryService.TryGetItem(after.Container, after.Slot, out var current);
+        var slotEmpty = current == null && _inventoryService.IsSlotEmpty(after.Container, after.Slot);
+        if (!WasConsumed(_currentItem, current, slotEmpty, resultObserved))
+        {
+            return;
+        }
+
+        if (resultVisible || _gameUiService.IsSalvageResultOpen())
+        {
+            if (resultVisible) _gameUiService.TryCloseSalvageResult();
+            _nextActionAt = now + ActionInterval;
+            return;
+        }
+
+        _processedCount++;
+        _currentItemRemaining--;
+        _currentItem = _currentItemRemaining > 0 ? after : null;
+        _gameUiService.TryRefreshSalvageItemList();
+        BeginSelecting(now + ActionInterval);
+    }
+
+    private bool ExceedsCurrentCount(long plannedQuantity) => _configuration.DesynthTargetMode == DesynthTargetMode.Count
+        && plannedQuantity > Math.Clamp(_configuration.DesynthTargetCount, 1, 999);
+
+    private bool SlotMatches(InventoryItemInfo expected) =>
+        _inventoryService.IsSameInventoryItemAvailable(expected, out var current)
+        && current.ItemLevel >= _configuration.DesynthMinLevel
+        && current.ItemLevel <= _configuration.DesynthMaxLevel
+        && MatchesPreview(expected, current);
+
+    internal static bool MatchesPreview(InventoryItemInfo expected, InventoryItemInfo current) =>
+        current.CanDesynth && current.Quantity == expected.Quantity && expected.HasSameInstance(current);
+
+    internal static bool WasConsumed(InventoryItemInfo before, InventoryItemInfo? current, bool slotEmpty, bool resultObserved) =>
+        resultObserved && (slotEmpty || (current != null &&
+            (!before.HasSameInstance(current) || current.Quantity == before.Quantity - 1)));
+
+    private bool IsResultVisible() => _gameUiService.IsAddonVisible(GameUiConstants.SalvageResultAddonName)
+        || _gameUiService.IsAddonVisible(GameUiConstants.SalvageAutoDialogAddonName);
+
+    private void FinishProcessing(string? reason = null)
+    {
+        var completion = _completionSource;
+        if (completion == null)
+        {
+            return;
+        }
+
+        _completionSource = null;
+        _currentItem = null;
+        _currentItemRemaining = 0;
+        _pendingItems.Clear();
+        if (reason != null)
+        {
+            _errors.Add(reason);
+            _pluginLog.Warning(reason);
+        }
+
+        completion.TrySetResult(new DesynthResult(_processedCount, 0, _errors.ToList()));
     }
 
     private enum DesynthState
     {
-        Idle,
         Selecting,
         WaitingForDialog,
-        Confirming,
         WaitingForResult,
     }
 }

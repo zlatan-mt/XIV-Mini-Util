@@ -15,11 +15,12 @@ public sealed class SearchTab : ITabComponent
     private readonly ShopDataCache _shopDataCache;
     private readonly ShopSearchService _shopSearchService;
     private string _searchQuery = string.Empty;
-    private List<(uint Id, string Name)> _searchResults = new();
+    private IReadOnlyList<(uint Id, string Name)> _searchResults = Array.Empty<(uint, string)>();
     private bool _isSearching;
     private string? _searchStatusMessage;
     private CancellationTokenSource? _searchCts;
     private readonly object _searchLock = new();
+    private bool _disposed;
 
     public SearchTab(ShopDataCache shopDataCache, ShopSearchService shopSearchService)
     {
@@ -32,9 +33,22 @@ public sealed class SearchTab : ITabComponent
         ImGui.Text("アイテム名で販売場所を検索");
         ImGui.Separator();
 
-        if (!_shopDataCache.IsInitialized)
+        var buildStatus = _shopDataCache.BuildStatus;
+        if (buildStatus.State is ShopCacheBuildState.Failed or ShopCacheBuildState.Canceled)
+        {
+            ImGui.TextWrapped(buildStatus.Message);
+            if (ImGui.Button("ショップデータを再取得"))
+            {
+                _ = _shopDataCache.RebuildAsync("検索画面から再試行");
+            }
+        }
+        else if (!_shopDataCache.IsInitialized)
         {
             ImGui.TextColored(new Vector4(1, 1, 0, 1), "ショップデータを準備中です...");
+        }
+
+        if (!_shopDataCache.IsInitialized)
+        {
             return;
         }
 
@@ -46,36 +60,41 @@ public sealed class SearchTab : ITabComponent
             _ = ExecuteSearchAsync(_searchQuery);
         }
 
-        if (_isSearching)
+        IReadOnlyList<(uint Id, string Name)> results;
+        bool isSearching;
+        string? statusMessage;
+        lock (_searchLock)
+        {
+            results = _searchResults;
+            isSearching = _isSearching;
+            statusMessage = _searchStatusMessage;
+        }
+
+        if (isSearching)
         {
             ImGui.Text("検索中...");
         }
-        else if (_searchStatusMessage != null)
+        else if (statusMessage != null)
         {
-            ImGui.TextWrapped(_searchStatusMessage);
+            ImGui.TextWrapped(statusMessage);
         }
 
         ImGui.Separator();
-
         ImGui.BeginChild("SearchResults", new Vector2(0, -1), true);
-
-        lock (_searchLock)
+        if (!isSearching && results.Count > 0)
         {
-            if (_searchResults.Count > 0)
+            ImGui.Text($"検索結果: {results.Count}件");
+            foreach (var (id, name) in results)
             {
-                ImGui.Text($"検索結果: {_searchResults.Count}件");
-                foreach (var (id, name) in _searchResults)
+                if (ImGui.Selectable($"{name}##{id}"))
                 {
-                    if (ImGui.Selectable($"{name}##{id}"))
-                    {
-                        _shopSearchService.Search(id);
-                    }
+                    _shopSearchService.Search(id);
                 }
             }
-            else if (!_isSearching && !string.IsNullOrEmpty(_searchStatusMessage) && _searchStatusMessage.Contains("0件"))
-            {
-                ImGui.TextDisabled("該当なし");
-            }
+        }
+        else if (!isSearching && statusMessage?.Contains("0件") == true)
+        {
+            ImGui.TextDisabled("該当なし");
         }
 
         ImGui.EndChild();
@@ -83,51 +102,67 @@ public sealed class SearchTab : ITabComponent
 
     public void Dispose()
     {
-        _searchCts?.Cancel();
-        _searchCts?.Dispose();
+        lock (_searchLock)
+        {
+            _disposed = true;
+            _searchCts?.Cancel();
+            _searchCts = null;
+        }
     }
 
     private async Task ExecuteSearchAsync(string query)
     {
-        _searchCts?.Cancel();
-        _searchCts?.Dispose();
-        _searchCts = new CancellationTokenSource();
-        var token = _searchCts.Token;
+        CancellationTokenSource source;
+        lock (_searchLock)
+        {
+            if (_disposed) return;
+            _searchCts?.Cancel();
+            source = new CancellationTokenSource();
+            _searchCts = source;
+            _isSearching = true;
+            _searchResults = Array.Empty<(uint, string)>();
+            _searchStatusMessage = null;
+        }
 
-        _isSearching = true;
-        _searchStatusMessage = null;
-
+        var token = source.Token;
         try
         {
-            // UIスレッドをブロックしないようにバックグラウンドで実行
-            var trimmedQuery = query.Trim();
             var results = await Task.Run(
-                () => _shopDataCache.SearchItemsByName(trimmedQuery, 50).ToList(),
-                token);
-
-            if (token.IsCancellationRequested)
-            {
-                return;
-            }
+                () => _shopDataCache.SearchItemsByName(query, 50, token).ToList(), token).ConfigureAwait(false);
 
             lock (_searchLock)
             {
-                _searchResults = results;
-                _searchStatusMessage = results.Count == 0 ? "該当するアイテムがありません（0件）" : null;
+                if (ReferenceEquals(_searchCts, source))
+                {
+                    _searchResults = results;
+                    _searchStatusMessage = results.Count == 0 ? "該当するアイテムがありません（0件）" : null;
+                }
             }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
-            if (ex is not TaskCanceledException)
+            lock (_searchLock)
             {
-                _searchStatusMessage = $"検索エラー: {ex.Message}";
+                if (ReferenceEquals(_searchCts, source))
+                {
+                    _searchStatusMessage = $"検索エラー: {ex.Message}";
+                }
             }
         }
         finally
         {
-            if (!token.IsCancellationRequested)
+            lock (_searchLock)
             {
-                _isSearching = false;
+                if (ReferenceEquals(_searchCts, source))
+                {
+                    _searchCts = null;
+                    _isSearching = false;
+                }
+
+                source.Dispose();
             }
         }
     }

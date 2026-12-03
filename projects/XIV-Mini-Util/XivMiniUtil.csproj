@@ -13,15 +13,15 @@
     <DalamudPluginInternalName>XivMiniUtil</DalamudPluginInternalName>
     <DalamudPluginName>XIV Mini Util</DalamudPluginName>
     <DalamudPluginAuthor>zlatan-mt</DalamudPluginAuthor>
-    <DalamudPluginDescription>キャラ選択画面の背景変更、マテリア操作・分解、販売場所・価格検索、日課と潜水艦の管理を支援します。</DalamudPluginDescription>
+    <DalamudPluginDescription>キャラ選択画面の背景変更、マテリア操作・分解、販売場所・価格検索、潜水艦の管理を支援します。</DalamudPluginDescription>
     <Name>XIV Mini Util</Name>
     <Author>zlatan-mt</Author>
-    <Description>キャラ選択画面の背景変更、マテリア操作・分解、販売場所・価格検索、日課と潜水艦の管理を支援します。</Description>
+    <Description>キャラ選択画面の背景変更、マテリア操作・分解、販売場所・価格検索、潜水艦の管理を支援します。</Description>
     <Punchline>キャラ選択の背景変更と日々の操作を支援します。</Punchline>
     <InternalName>XivMiniUtil</InternalName>
     <AssemblyName>XivMiniUtil</AssemblyName>
-    <AssemblyVersion>0.4.4.0</AssemblyVersion>
-    <Version>0.4.4</Version>
+    <AssemblyVersion>0.5.0.0</AssemblyVersion>
+    <Version>0.5.0</Version>
     <PackageProjectUrl>https://github.com/zlatan-mt/XIV-Mini-Util</PackageProjectUrl>
     <RepositoryUrl>https://github.com/zlatan-mt/XIV-Mini-Util</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
@@ -42,31 +42,23 @@
     </Reference>
   </ItemGroup>
 
-  <PropertyGroup>
-    <DevPluginOutputDir Condition="'$(APPDATA)' != ''">$(APPDATA)\XIVLauncher\devPlugins\XivMiniUtil\</DevPluginOutputDir>
-    <DevPluginOutputDir Condition="'$(APPDATA)' == ''">/tmp/XivMiniUtil/</DevPluginOutputDir>
-  </PropertyGroup>
-
   <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
     <DalamudPluginInternalName>XivMiniUtil.Dev</DalamudPluginInternalName>
     <DalamudPluginName>XIV Mini Util (Dev)</DalamudPluginName>
+    <Name>XIV Mini Util (Dev)</Name>
     <InternalName>XivMiniUtil.Dev</InternalName>
     <AssemblyName>XivMiniUtil.Dev</AssemblyName>
     <DevPluginOutputDir Condition="'$(APPDATA)' != ''">$(APPDATA)\XIVLauncher\devPlugins\XivMiniUtil.Dev\</DevPluginOutputDir>
     <DevPluginOutputDir Condition="'$(APPDATA)' == ''">/tmp/XivMiniUtil.Dev/</DevPluginOutputDir>
   </PropertyGroup>
 
-  <Target Name="CopyDevPluginOutput" AfterTargets="Build" Condition="'$(DevPluginOutputDir)' != ''">
+  <Target Name="CopyDevPluginOutput" AfterTargets="DefaultDalamudPackagerDebug" Condition="'$(Configuration)' == 'Debug' and '$(DevPluginOutputDir)' != ''">
     <MakeDir Directories="$(DevPluginOutputDir)" Condition="!Exists('$(DevPluginOutputDir)')" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(DevPluginOutputDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="$(TargetDir)$(AssemblyName).json"
-          DestinationFiles="$(DevPluginOutputDir)manifest.json"
-          SkipUnchangedFiles="true"
-          Condition="Exists('$(TargetDir)$(AssemblyName).json')" />
+          DestinationFiles="$([System.IO.Path]::Combine('$(DevPluginOutputDir)', 'manifest.json'))" />
     <Copy SourceFiles="$(TargetDir)$(AssemblyName).json"
-          DestinationFiles="$(DevPluginOutputDir)$(AssemblyName).json"
-          SkipUnchangedFiles="true"
-          Condition="Exists('$(TargetDir)$(AssemblyName).json')" />
+          DestinationFolder="$(DevPluginOutputDir)" />
   </Target>
 
 </Project>

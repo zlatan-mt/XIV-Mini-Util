@@ -21,14 +21,16 @@ public sealed class MateriaExtractService : IDisposable
     private readonly Configuration _configuration;
     private readonly AddonStateTracker _addonStateTracker;
 
-    private readonly TimeSpan _scanInterval = TimeSpan.FromSeconds(2);
-    private readonly TimeSpan _cooldownInterval = TimeSpan.FromSeconds(1);
-    private readonly TimeSpan _failureBackoffInterval = TimeSpan.FromSeconds(10);
-    private readonly TimeSpan _dialogOpenTimeout = TimeSpan.FromSeconds(4);
+    private const long _scanInterval = 2_000;
+    private const long _cooldownInterval = 1_000;
+    private const long _failureBackoffInterval = 10_000;
+    private const long _dialogOpenTimeout = 4_000;
     private const int MaxConsecutiveUiFailures = 3;
 
-    private DateTime _nextActionAt = DateTime.UtcNow;
-    private DateTime _dialogExpectedBy = DateTime.MinValue;
+    private long _nextActionAt;
+    private long _dialogExpectedBy;
+    private long _resultExpectedBy;
+    private bool _waitingForResult;
     private ExtractState _state = ExtractState.Disabled;
     private InventoryItemInfo? _currentItem;
     private long _scanId;
@@ -36,7 +38,7 @@ public sealed class MateriaExtractService : IDisposable
     private int _consecutiveUiFailures;
     private bool _waitingForMaterializeDialog;
     private bool _isPausedForRetrieval;
-    private bool _retrievalPauseWasEnabled;
+    private int _dialogCloseVersion;
 
     public MateriaExtractService(
         IFramework framework,
@@ -57,26 +59,22 @@ public sealed class MateriaExtractService : IDisposable
 
         _framework.Update += OnFrameworkUpdate;
 
-        if (_configuration.MateriaExtractEnabled)
-        {
-            Enable();
-        }
+        SyncFromConfiguration();
     }
 
     public bool IsEnabled => _state != ExtractState.Disabled;
     public bool IsProcessing => _state is ExtractState.Scanning or ExtractState.Extracting or ExtractState.Waiting;
-    public bool HasPendingMaterializeDialog => _waitingForMaterializeDialog;
+    public bool HasPendingMaterializeDialog => _waitingForMaterializeDialog || _waitingForResult;
     public bool IsPausedForRetrieval => _isPausedForRetrieval;
 
     public bool TryPauseForRetrieval(out IDisposable? pauseLease)
     {
         pauseLease = null;
-        if (_isPausedForRetrieval || _waitingForMaterializeDialog)
+        if (_isPausedForRetrieval || HasPendingMaterializeDialog)
         {
             return false;
         }
 
-        _retrievalPauseWasEnabled = IsEnabled && _configuration.MateriaExtractEnabled;
         _isPausedForRetrieval = true;
         pauseLease = new RetrievalPauseLease(this);
         return true;
@@ -84,69 +82,71 @@ public sealed class MateriaExtractService : IDisposable
 
     public void Enable()
     {
-        _state = ExtractState.Scanning;
         _configuration.MateriaExtractEnabled = true;
-        _consecutiveUiFailures = 0;
-        _waitingForMaterializeDialog = false;
+        SyncFromConfiguration();
         _configuration.Save();
     }
 
     public void Disable()
     {
-        _state = ExtractState.Disabled;
-        _currentItem = null;
-        _consecutiveUiFailures = 0;
-        _waitingForMaterializeDialog = false;
         _configuration.MateriaExtractEnabled = false;
+        SyncFromConfiguration();
         _configuration.Save();
+    }
+
+    public void SyncFromConfiguration()
+    {
+        var enabled = _configuration.MateriaFeatureEnabled && _configuration.MateriaExtractEnabled;
+        if (enabled == IsEnabled)
+        {
+            return;
+        }
+
+        ClearPendingSelection();
+        _consecutiveUiFailures = 0;
+        _state = enabled ? ExtractState.Scanning : ExtractState.Disabled;
+        _nextActionAt = Environment.TickCount64;
     }
 
     public void Dispose()
     {
         _framework.Update -= OnFrameworkUpdate;
-        ReleaseRetrievalPause();
+        ClearPendingSelection();
+        _isPausedForRetrieval = false;
+        _state = ExtractState.Disabled;
     }
 
     private void OnFrameworkUpdate(IFramework framework)
     {
-        if (_isPausedForRetrieval)
+        SyncFromConfiguration();
+        if (_state == ExtractState.Disabled || _isPausedForRetrieval)
         {
             return;
         }
 
-        if (_state == ExtractState.Disabled)
+        if (!_inventoryService.IsPlayerLoggedIn || _condition[ConditionFlag.BetweenAreas])
         {
+            ClearPendingSelection();
+            _state = ExtractState.Scanning;
             return;
         }
 
-        if (!_inventoryService.IsPlayerLoggedIn)
+        var now = Environment.TickCount64;
+        if (_waitingForResult)
         {
+            ProcessPendingResult(now);
             return;
         }
 
-        if (DateTime.UtcNow < _nextActionAt)
-        {
-            return;
-        }
-
-        var now = DateTime.UtcNow;
         if (_waitingForMaterializeDialog)
         {
-            if (_gameUiService.IsAddonVisible(GameUiConstants.MaterializeDialogAddonName))
-            {
-                ExecuteExtract();
-                return;
-            }
-            else if (now < _dialogExpectedBy)
-            {
-                _nextActionAt = _dialogExpectedBy;
-                return;
-            }
-            else
-            {
-                HandleUiFailure("マテリア精製の確認ダイアログが開きません。対象がない可能性があります。");
-                return;
-            }
+            ProcessPendingConfirmation(now);
+            return;
+        }
+
+        if (now < _nextActionAt)
+        {
+            return;
         }
 
         var isMaterializeOpen =
@@ -164,13 +164,13 @@ public sealed class MateriaExtractService : IDisposable
             case ExtractState.Extracting:
                 if (blockedReason != "None")
                 {
-                    LogBlocked(now, blockedReason, isMaterializeOpen, GetActiveScanId());
+                    LogBlocked(blockedReason, isMaterializeOpen, GetActiveScanId());
                     _state = ExtractState.Waiting;
-                    _nextActionAt = now.Add(_cooldownInterval);
+                    _nextActionAt = now + _cooldownInterval;
                     break;
                 }
 
-                ExecuteExtract();
+                SelectFirstItem(now);
                 break;
             case ExtractState.Waiting:
                 _state = ExtractState.Scanning;
@@ -181,17 +181,17 @@ public sealed class MateriaExtractService : IDisposable
         }
     }
 
-    private void ScanForItem(DateTime now, string blockedReason, bool isMaterializeOpen)
+    private void ScanForItem(long now, string blockedReason, bool isMaterializeOpen)
     {
         _currentScanId = Interlocked.Increment(ref _scanId);
         var snapshot = _inventoryService.GetMateriaScanSnapshot();
         _currentItem = snapshot.EligibleItems.FirstOrDefault();
-        LogScan(now, snapshot, blockedReason, isMaterializeOpen, _currentScanId);
+        LogScan(snapshot, blockedReason, isMaterializeOpen, _currentScanId);
 
         if (_currentItem == null)
         {
             _state = ExtractState.Idle;
-            _nextActionAt = now.Add(_scanInterval);
+            _nextActionAt = now + _scanInterval;
             _consecutiveUiFailures = 0;
             return;
         }
@@ -199,89 +199,126 @@ public sealed class MateriaExtractService : IDisposable
         if (blockedReason != "None")
         {
             _state = ExtractState.Waiting;
-            _nextActionAt = now.Add(_cooldownInterval);
+            _nextActionAt = now + _cooldownInterval;
             return;
         }
 
         _state = ExtractState.Extracting;
     }
 
-    private void ExecuteExtract()
+    private void SelectFirstItem(long now)
     {
-        if (_currentItem == null)
+        if (!_gameUiService.IsAddonVisible(GameUiConstants.MaterializeAddonName))
         {
-            _state = ExtractState.Scanning;
-            return;
-        }
-
-        if (!_inventoryService.IsSameInventoryItemAvailable(_currentItem, out var currentItem)
-            || currentItem.Spiritbond < 10000
-            || !currentItem.CanExtractMateria)
-        {
-            _pluginLog.Information($"マテリア精製対象がなくなったため停止: {_currentItem.Name}");
-            _currentItem = null;
-            _state = ExtractState.Idle;
-            _nextActionAt = DateTime.UtcNow.Add(_scanInterval);
-            return;
-        }
-
-        if (_waitingForMaterializeDialog)
-        {
-            // 自身が選択直後に待機状態を設定した確認だけを確定する。
-            if (_gameUiService.TryConfirmMaterializeDialog())
-            {
-                _pluginLog.Information($"マテリア精製を実行: {_currentItem.Name}");
-                _consecutiveUiFailures = 0;
-                _waitingForMaterializeDialog = false;
-            }
-            else
-            {
-                HandleUiFailure($"マテリア精製の実行に失敗: {_currentItem.Name}");
-                return;
-            }
-        }
-        else if (_gameUiService.IsAddonVisible(GameUiConstants.MaterializeDialogAddonName))
-        {
-            // 手動操作や他機能が開いたダイアログには触れない。
-            _pluginLog.Warning("所有していないマテリア精製確認ダイアログを検出したため操作を保留します。");
+            ClearPendingSelection();
             _state = ExtractState.Waiting;
-            _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-            return;
-        }
-        else if (_gameUiService.IsAddonVisible(GameUiConstants.MaterializeAddonName))
-        {
-            if (_gameUiService.TrySelectMaterializeFirstItem())
-            {
-                _pluginLog.Information($"マテリア精製の選択を実行: {_currentItem.Name}");
-                _waitingForMaterializeDialog = true;
-                _dialogExpectedBy = DateTime.UtcNow.Add(_dialogOpenTimeout);
-                _state = ExtractState.Waiting;
-                _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
-                return;
-            }
-            else
-            {
-                HandleUiFailure($"マテリア精製の選択に失敗: {_currentItem.Name}");
-                return;
-            }
-        }
-        else
-        {
-            _pluginLog.Warning("マテリア精製ウィンドウが開いていません。");
-            _state = ExtractState.Waiting;
-            _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
+            _nextActionAt = now + _cooldownInterval;
             return;
         }
 
-        _currentItem = null;
+        // ゲーム側の並び順で先頭にある装備を、選択直前に所持品と照合する。
+        SelectListEntry(now, _gameUiService.TryGetMaterializeFirstItem(_inventoryService, out var firstRow)
+            ? firstRow : null);
+    }
+
+    private void SelectListEntry(long now, InventoryItemInfo? firstRow)
+    {
+        if (firstRow is not { Spiritbond: >= 10_000, CanExtractMateria: true })
+        {
+            ClearPendingSelection();
+            _state = ExtractState.Waiting;
+            _nextActionAt = now + _scanInterval;
+            return;
+        }
+
+        _currentItem = firstRow;
+        _dialogCloseVersion = _addonStateTracker.GetCloseVersion(GameUiConstants.MaterializeDialogAddonName);
+        _waitingForMaterializeDialog = true;
+        _dialogExpectedBy = now + _dialogOpenTimeout;
         _state = ExtractState.Waiting;
-        _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
+        if (!_gameUiService.TrySelectMaterializeFirstItem(_inventoryService, firstRow))
+        {
+            HandleUiFailure($"マテリア精製の選択に失敗: {firstRow.Name}");
+        }
+    }
+
+    private void ProcessPendingConfirmation(long now)
+    {
+        if (_currentItem == null
+            || !_inventoryService.IsSameInventoryItemAvailable(_currentItem, out var currentItem)
+            || currentItem != _currentItem
+            || _addonStateTracker.GetCloseVersion(GameUiConstants.MaterializeDialogAddonName) != _dialogCloseVersion)
+        {
+            ClearPendingSelection();
+            _state = ExtractState.Waiting;
+            _nextActionAt = now + _scanInterval;
+            return;
+        }
+
+        if (now >= _dialogExpectedBy)
+        {
+            HandleUiFailure("マテリア精製の確認ダイアログが開きません。");
+            return;
+        }
+
+        if (!_gameUiService.IsAddonVisible(GameUiConstants.MaterializeDialogAddonName))
+        {
+            return;
+        }
+
+        if (!_gameUiService.TryConfirmMaterializeDialog(currentItem))
+        {
+            HandleUiFailure($"マテリア精製の確認対象が一致しないか、確定できません: {currentItem.Name}");
+            return;
+        }
+
+        _waitingForMaterializeDialog = false;
+        _waitingForResult = true;
+        _resultExpectedBy = now + _dialogOpenTimeout;
+    }
+
+    internal static bool ExtractionObserved(InventoryItemInfo before, InventoryItemInfo? after, bool slotEmpty) =>
+        slotEmpty || (after != null && (after.Spiritbond < before.Spiritbond || !before.HasSameInstance(after)));
+
+    private void ProcessPendingResult(long now)
+    {
+        var before = _currentItem!;
+        _inventoryService.TryGetItem(before.Container, before.Slot, out var after);
+        var slotEmpty = after == null && _inventoryService.IsSlotEmpty(before.Container, before.Slot);
+        ApplyPendingResult(now, before, after, slotEmpty);
+    }
+
+    private void ApplyPendingResult(long now, InventoryItemInfo before, InventoryItemInfo? after, bool slotEmpty)
+    {
+        if (ExtractionObserved(before, after, slotEmpty))
+        {
+            _pluginLog.Information($"マテリア精製の結果を確認: {before.Name}");
+            _consecutiveUiFailures = 0;
+            ClearPendingSelection();
+            _state = ExtractState.Waiting;
+            _nextActionAt = now + _cooldownInterval;
+            return;
+        }
+
+        if (now >= _resultExpectedBy)
+        {
+            _pluginLog.Warning($"マテリア精製の結果を確認できないため自動精製を停止: {before.Name}");
+            Disable();
+        }
+    }
+
+    private void ClearPendingSelection()
+    {
+        _waitingForMaterializeDialog = false;
+        _waitingForResult = false;
+        _currentItem = null;
+        _dialogExpectedBy = 0;
     }
 
     private void HandleUiFailure(string message)
     {
         _consecutiveUiFailures++;
-        _waitingForMaterializeDialog = false;
+        ClearPendingSelection();
         _pluginLog.Warning($"{message} 連続失敗={_consecutiveUiFailures}/{MaxConsecutiveUiFailures}");
 
         if (_consecutiveUiFailures >= MaxConsecutiveUiFailures)
@@ -291,15 +328,19 @@ public sealed class MateriaExtractService : IDisposable
             return;
         }
 
-        _currentItem = null;
         _state = ExtractState.Waiting;
-        _nextActionAt = DateTime.UtcNow.Add(_failureBackoffInterval);
+        _nextActionAt = Environment.TickCount64 + _failureBackoffInterval;
     }
 
-    private void LogScan(DateTime now, MateriaScanSnapshot snapshot, string blockedReason, bool isMaterializeOpen, long scanId)
+    private void LogScan(MateriaScanSnapshot snapshot, string blockedReason, bool isMaterializeOpen, long scanId)
     {
-        var matState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeAddonName, now);
-        var dlgState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeDialogAddonName, now);
+        if (!_configuration.DevModeEnabled)
+        {
+            return;
+        }
+
+        var matState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeAddonName);
+        var dlgState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeDialogAddonName);
 
         _gameUiService.TryGetAddonInfo(GameUiConstants.MaterializeAddonName, out var matPtr, out var matVisible);
         _gameUiService.TryGetAddonInfo(GameUiConstants.MaterializeDialogAddonName, out var dlgPtr, out var dlgVisible);
@@ -329,10 +370,15 @@ public sealed class MateriaExtractService : IDisposable
             flags);
     }
 
-    private void LogBlocked(DateTime now, string blockedReason, bool isMaterializeOpen, long scanId)
+    private void LogBlocked(string blockedReason, bool isMaterializeOpen, long scanId)
     {
-        var matState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeAddonName, now);
-        var dlgState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeDialogAddonName, now);
+        if (!_configuration.DevModeEnabled)
+        {
+            return;
+        }
+
+        var matState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeAddonName);
+        var dlgState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeDialogAddonName);
         var flags = string.Join(",", GetActiveConditionFlags());
 
         _pluginLog.Debug(
@@ -392,19 +438,12 @@ public sealed class MateriaExtractService : IDisposable
         }
 
         _isPausedForRetrieval = false;
-        if (_retrievalPauseWasEnabled && _configuration.MateriaExtractEnabled)
+        SyncFromConfiguration();
+        if (IsEnabled)
         {
             _state = ExtractState.Scanning;
-            _nextActionAt = DateTime.UtcNow.Add(_cooldownInterval);
+            _nextActionAt = Environment.TickCount64 + _cooldownInterval;
         }
-        else if (!_configuration.MateriaExtractEnabled)
-        {
-            _state = ExtractState.Disabled;
-            _currentItem = null;
-            _waitingForMaterializeDialog = false;
-        }
-
-        _retrievalPauseWasEnabled = false;
     }
 
     private sealed class RetrievalPauseLease : IDisposable

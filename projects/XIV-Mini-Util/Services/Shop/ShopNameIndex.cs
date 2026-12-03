@@ -2,209 +2,79 @@
 // Description: アイテム名・染色名の索引生成と名前正規化を担当する
 // Reason: ShopDataCacheの索引構築責務を分離して保守性を高めるため
 // RELEVANT FILES: projects/XIV-Mini-Util/Services/ShopDataCache.cs
-using Dalamud.Plugin.Services;
+using Lumina.Excel;
 using Lumina.Excel.Sheets;
-using System;
-using System.Collections.Generic;
 
 namespace XivMiniUtil.Services.Shop;
 
 internal sealed class ShopNameIndex
 {
-    private readonly IDataManager _dataManager;
-    private readonly Dictionary<string, uint> _itemNameToId = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, uint> _itemNameNormalizedToId = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, uint> _stainNameToItemId = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, uint> _stainNameNormalizedToItemId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, uint> _itemNameToId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, uint> _normalizedNameToId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<uint, string> _itemNames = new();
+    private readonly Dictionary<uint, uint[]> _stainItems = new();
+    private readonly HashSet<uint> _stainItemIds = new();
+    private readonly HashSet<uint> _colorants = new();
 
-    public ShopNameIndex(IDataManager dataManager)
+    public ShopNameIndex(ExcelSheet<Item> items, ExcelSheet<Stain> stains, CancellationToken cancellationToken)
     {
-        _dataManager = dataManager;
-    }
-
-    public uint GetItemIdFromName(string itemName)
-    {
-        if (string.IsNullOrWhiteSpace(itemName))
+        foreach (var item in items)
         {
-            return 0;
-        }
-
-        EnsureItemNameIndex();
-        if (_itemNameToId.TryGetValue(itemName, out var itemId))
-        {
-            return itemId;
-        }
-
-        var normalized = NormalizeName(itemName);
-        return _itemNameNormalizedToId.TryGetValue(normalized, out var normalizedId) ? normalizedId : 0;
-    }
-
-    public void Reset()
-    {
-        _itemNameToId.Clear();
-        _itemNameNormalizedToId.Clear();
-        _stainNameToItemId.Clear();
-        _stainNameNormalizedToItemId.Clear();
-    }
-
-    public uint GetItemIdFromStainName(string stainName)
-    {
-        if (string.IsNullOrWhiteSpace(stainName))
-        {
-            return 0;
-        }
-
-        EnsureStainNameIndex();
-        if (_stainNameToItemId.TryGetValue(stainName, out var itemId))
-        {
-            return itemId;
-        }
-
-        var normalized = NormalizeName(stainName);
-        return _stainNameNormalizedToItemId.TryGetValue(normalized, out var normalizedItemId) ? normalizedItemId : 0;
-    }
-
-    public static bool IsLikelyDyeItemName(string name)
-    {
-        return name.Contains("染料", StringComparison.Ordinal)
-            || name.Contains("カララント", StringComparison.Ordinal)
-            || name.Contains("Dye", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Colorant", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private void EnsureItemNameIndex()
-    {
-        if (_itemNameToId.Count > 0 || _itemNameNormalizedToId.Count > 0)
-        {
-            return;
-        }
-
-        var itemSheet = _dataManager.GetExcelSheet<Item>();
-        if (itemSheet == null)
-        {
-            return;
-        }
-
-        foreach (var itemRow in itemSheet)
-        {
-            if (itemRow.RowId == 0)
-            {
+            cancellationToken.ThrowIfCancellationRequested();
+            var name = item.Name.ToString();
+            if (item.RowId == 0 || string.IsNullOrWhiteSpace(name))
                 continue;
-            }
 
-            var name = itemRow.Name.ToString();
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                continue;
-            }
-
-            if (!_itemNameToId.ContainsKey(name))
-            {
-                _itemNameToId[name] = itemRow.RowId;
-            }
-
+            _itemNames.Add(item.RowId, name);
+            _itemNameToId.TryAdd(name, item.RowId);
             var normalized = NormalizeName(name);
-            if (!string.IsNullOrEmpty(normalized) && !_itemNameNormalizedToId.ContainsKey(normalized))
+            if (normalized.Length > 0)
+                _normalizedNameToId.TryAdd(normalized, item.RowId);
+            if (IsLikelyDyeItemName(name))
+                _colorants.Add(item.RowId);
+        }
+
+        foreach (var stain in stains)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var candidates = ShopDataExtractors.GetStainItemIds(stain);
+            if (stain.RowId != 0 && candidates.Length > 0)
             {
-                _itemNameNormalizedToId[normalized] = itemRow.RowId;
+                _stainItems.Add(stain.RowId, candidates);
+                _stainItemIds.UnionWith(candidates);
             }
         }
     }
 
-    private void EnsureStainNameIndex()
-    {
-        if (_stainNameToItemId.Count > 0 || _stainNameNormalizedToItemId.Count > 0)
-        {
-            return;
-        }
+    public string GetItemName(uint itemId) => _itemNames.GetValueOrDefault(itemId) ?? string.Empty;
 
-        var stainSheet = _dataManager.GetExcelSheet<Stain>();
-        var itemSheet = _dataManager.GetExcelSheet<Item>();
-        if (stainSheet == null || itemSheet == null)
-        {
-            return;
-        }
+    public bool IsStainItem(uint itemId) => _stainItemIds.Contains(itemId);
 
-        var stainNames = new HashSet<string>(StringComparer.Ordinal);
-        var stainNamesNormalized = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var stainRow in stainSheet)
-        {
-            if (stainRow.RowId == 0)
-            {
-                continue;
-            }
+    public bool IsColorant(uint itemId) => IsStainItem(itemId) || _colorants.Contains(itemId);
 
-            var name = stainRow.Name.ToString();
-            if (!string.IsNullOrWhiteSpace(name))
-            {
-                stainNames.Add(name);
-                var normalized = NormalizeName(name);
-                if (!string.IsNullOrEmpty(normalized))
-                {
-                    stainNamesNormalized.Add(normalized);
-                }
-            }
-        }
+    public IReadOnlyList<uint> GetStainItemCandidates(uint stainId) =>
+        _stainItems.GetValueOrDefault(stainId) ?? Array.Empty<uint>();
 
-        var stainNormalizedList = new List<string>(stainNamesNormalized);
+    public uint GetItemIdFromName(string name) =>
+        _itemNameToId.TryGetValue(name, out var id) ? id : _normalizedNameToId.GetValueOrDefault(NormalizeName(name));
 
-        foreach (var itemRow in itemSheet)
-        {
-            if (itemRow.RowId == 0)
-            {
-                continue;
-            }
-
-            var name = itemRow.Name.ToString();
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                continue;
-            }
-
-            if (stainNames.Contains(name) && !_stainNameToItemId.ContainsKey(name))
-            {
-                _stainNameToItemId[name] = itemRow.RowId;
-            }
-
-            var normalized = NormalizeName(name);
-            if (!string.IsNullOrEmpty(normalized) && stainNamesNormalized.Contains(normalized) && !_stainNameNormalizedToItemId.ContainsKey(normalized))
-            {
-                _stainNameNormalizedToItemId[normalized] = itemRow.RowId;
-            }
-
-            if (!IsLikelyDyeItemName(name) || string.IsNullOrEmpty(normalized))
-            {
-                continue;
-            }
-
-            foreach (var stainNormalized in stainNormalizedList)
-            {
-                if (!_stainNameNormalizedToItemId.ContainsKey(stainNormalized) && normalized.Contains(stainNormalized, StringComparison.Ordinal))
-                {
-                    _stainNameNormalizedToItemId[stainNormalized] = itemRow.RowId;
-                }
-            }
-        }
-    }
+    public static bool IsLikelyDyeItemName(string name) =>
+        name.Contains("染料", StringComparison.Ordinal)
+        || name.Contains("カララント", StringComparison.Ordinal)
+        || name.Contains("Dye", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("Colorant", StringComparison.OrdinalIgnoreCase)
+        || ColorantItemResolver.IsDyeRemover(name);
 
     private static string NormalizeName(string name)
     {
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return string.Empty;
-        }
-
         var buffer = new char[name.Length];
         var length = 0;
         foreach (var ch in name)
         {
             if (char.IsLetterOrDigit(ch))
-            {
-                buffer[length] = ch;
-                length++;
-            }
+                buffer[length++] = ch;
         }
 
-        return length == 0 ? string.Empty : new string(buffer, 0, length);
+        return new string(buffer, 0, length);
     }
 }

@@ -8,6 +8,7 @@ internal sealed class CharaSelectReplayTracker
     private ulong _contentId;
     private uint _emoteId;
     private nint _characterAddress;
+    private (CharaSelectActorIdentityKey Actor, uint Emote)? _unavailable;
 
     public bool ShouldReplay(ulong contentId, uint emoteId, nint characterAddress, bool force)
     {
@@ -29,8 +30,15 @@ internal sealed class CharaSelectReplayTracker
         _characterAddress = characterAddress;
     }
 
+    public bool IsUnavailable(CharaSelectActorIdentityKey actor, uint emoteId)
+        => _unavailable == (actor, emoteId);
+
+    public void MarkUnavailable(CharaSelectActorIdentityKey actor, uint emoteId)
+        => _unavailable = (actor, emoteId);
+
     public void Clear()
     {
+        _unavailable = null;
         _contentId = 0;
         _emoteId = 0;
         _characterAddress = nint.Zero;

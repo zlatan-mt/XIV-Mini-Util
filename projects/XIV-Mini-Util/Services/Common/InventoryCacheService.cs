@@ -15,7 +15,11 @@ public sealed class InventoryCacheService
 
     private InventoryPreviewSnapshot _snapshot = InventoryPreviewSnapshot.Empty;
     private DesynthPreviewRequest? _lastRequest;
-    private bool _dirty = true;
+    private volatile bool _dirty = true;
+    private bool _wasLoggedIn;
+    private long _refreshAfter;
+    private bool _lastMateria;
+    private bool _lastDesynth;
 
     public InventoryCacheService(InventoryService inventoryService, IPluginLog pluginLog)
     {
@@ -23,11 +27,20 @@ public sealed class InventoryCacheService
         _pluginLog = pluginLog;
     }
 
-    public InventoryPreviewSnapshot GetSnapshot(DesynthPreviewRequest request, bool forceRefresh = false)
+    public InventoryPreviewSnapshot GetSnapshot(DesynthPreviewRequest request, bool materia, bool desynth, bool forceRefresh = false)
     {
-        if (forceRefresh || _dirty || _lastRequest == null || !_lastRequest.Equals(request))
+        var loggedIn = _inventoryService.IsPlayerLoggedIn;
+        var now = Environment.TickCount64;
+        if (forceRefresh || _dirty || _wasLoggedIn != loggedIn || _lastRequest?.Equals(request) != true
+            || materia != _lastMateria || desynth != _lastDesynth
+            || (loggedIn && (materia || desynth) && now >= _refreshAfter))
         {
-            Refresh(request);
+            _dirty = false;
+            _wasLoggedIn = loggedIn;
+            _refreshAfter = now + 1_000;
+            _lastMateria = materia;
+            _lastDesynth = desynth;
+            Refresh(request, materia, desynth);
         }
 
         return _snapshot;
@@ -38,51 +51,17 @@ public sealed class InventoryCacheService
         _dirty = true;
     }
 
-    private void Refresh(DesynthPreviewRequest request)
+    private void Refresh(DesynthPreviewRequest request, bool materia, bool desynth)
     {
         _lastRequest = request;
-
-        if (!_inventoryService.IsPlayerLoggedIn)
-        {
-            _snapshot = InventoryPreviewSnapshot.Empty;
-            _dirty = false;
-            return;
-        }
-
         try
         {
-            var extractableItems = _inventoryService.GetExtractableItems().ToList();
-            var extractableQuantity = extractableItems.Sum(item => item.Quantity);
-
-            var desynthableItems = _inventoryService.GetDesynthableItems(request.MinLevel, request.MaxLevel).ToList();
-            var desynthableQuantity = desynthableItems.Sum(item => item.Quantity);
-
-            var targetCount = request.TargetMode == DesynthTargetMode.Count
-                ? Math.Clamp(request.NormalizedTargetCount, 1, 999)
-                : desynthableQuantity;
-            var effectiveCount = request.TargetMode == DesynthTargetMode.Count
-                ? Math.Min(desynthableQuantity, targetCount)
-                : desynthableQuantity;
-
-            _snapshot = new InventoryPreviewSnapshot(
-                DateTime.UtcNow,
-                true,
-                extractableItems,
-                extractableItems.Count,
-                extractableQuantity,
-                desynthableItems,
-                desynthableItems.Count,
-                desynthableQuantity,
-                effectiveCount,
-                _inventoryService.GetMaxItemLevel(),
-                request);
+            _snapshot = _inventoryService.ScanPreview(request, materia, desynth);
         }
         catch (Exception ex)
         {
             _pluginLog.Error(ex, "インベントリ集計の更新に失敗しました。");
             _snapshot = InventoryPreviewSnapshot.Empty;
         }
-
-        _dirty = false;
     }
 }

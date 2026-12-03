@@ -10,47 +10,91 @@ internal sealed class ShopCacheBuildCoordinator : IDisposable
     private Task? currentTask;
     private CancellationTokenSource? cancellation;
 
-    public int Generation { get; private set; }
+    private int generation;
+    private bool disposed;
+    private bool retryRequired;
 
-    public Task Start(
-        bool rebuild,
-        Func<int, CancellationToken, Task> build)
+    public int Generation => Volatile.Read(ref generation);
+
+    public bool IsCurrent(int buildGeneration) => buildGeneration == Generation;
+
+    public Task Start(bool rebuild, Func<int, CancellationToken, Task> build, Action? onStarted = null)
     {
         lock (syncRoot)
         {
-            if (!rebuild && currentTask != null)
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (!rebuild && !retryRequired && currentTask is { IsCanceled: false, IsFaulted: false }
+                && cancellation?.IsCancellationRequested != true)
             {
                 return currentTask;
             }
 
             cancellation?.Cancel();
-            cancellation?.Dispose();
-            cancellation = new CancellationTokenSource();
-
-            var generation = ++Generation;
-            var token = cancellation.Token;
-            currentTask = Task.Run(() => build(generation, token), token);
+            var source = new CancellationTokenSource();
+            cancellation = source;
+            retryRequired = false;
+            var buildGeneration = ++generation;
+            onStarted?.Invoke();
+            currentTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await build(buildGeneration, source.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    lock (syncRoot)
+                    {
+                        if (ReferenceEquals(cancellation, source)) retryRequired = true;
+                    }
+                    throw;
+                }
+                finally
+                {
+                    lock (syncRoot)
+                    {
+                        if (ReferenceEquals(cancellation, source)) cancellation = null;
+                        source.Dispose();
+                    }
+                }
+            });
+            _ = currentTask.ContinueWith(
+                task => { _ = task.Exception; },
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
             return currentTask;
         }
     }
 
-    public void Cancel()
+    public void Cancel(Action? onCanceled = null)
     {
         lock (syncRoot)
         {
-            cancellation?.Cancel();
+            if (!disposed && cancellation != null)
+            {
+                generation++;
+                retryRequired = true;
+                onCanceled?.Invoke();
+                cancellation.Cancel();
+            }
         }
     }
 
-    public bool IsCurrent(int generation) => generation == Generation;
+    public void IfCurrent(int buildGeneration, Action action)
+    {
+        lock (syncRoot)
+        {
+            if (!disposed && buildGeneration == generation) action();
+        }
+    }
 
     public void Dispose()
     {
         lock (syncRoot)
         {
+            disposed = true;
             cancellation?.Cancel();
-            cancellation?.Dispose();
-            cancellation = null;
         }
     }
 }

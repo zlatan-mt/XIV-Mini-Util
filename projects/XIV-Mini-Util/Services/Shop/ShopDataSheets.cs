@@ -14,6 +14,7 @@ internal sealed class ShopDataSheets
         ExcelSheet<Item> itemSheet,
         ExcelSheet<GilShop> gilShopSheet,
         ExcelSheet<SpecialShop> specialShopSheet,
+        ExcelSheet<TopicSelect> topicSelectSheet,
         ExcelSheet<ENpcBase> npcBaseSheet,
         ExcelSheet<ENpcResident> npcResidentSheet,
         ExcelSheet<Level> levelSheet,
@@ -23,6 +24,7 @@ internal sealed class ShopDataSheets
         ItemSheet = itemSheet;
         GilShopSheet = gilShopSheet;
         SpecialShopSheet = specialShopSheet;
+        TopicSelectSheet = topicSelectSheet;
         NpcBaseSheet = npcBaseSheet;
         NpcResidentSheet = npcResidentSheet;
         LevelSheet = levelSheet;
@@ -33,28 +35,39 @@ internal sealed class ShopDataSheets
     public ExcelSheet<Item> ItemSheet { get; }
     public ExcelSheet<GilShop> GilShopSheet { get; }
     public ExcelSheet<SpecialShop> SpecialShopSheet { get; }
+    public ExcelSheet<TopicSelect> TopicSelectSheet { get; }
     public ExcelSheet<ENpcBase> NpcBaseSheet { get; }
     public ExcelSheet<ENpcResident> NpcResidentSheet { get; }
     public ExcelSheet<Level> LevelSheet { get; }
     public ExcelSheet<TerritoryType> TerritorySheet { get; }
     public ExcelSheet<Map> MapSheet { get; }
 
-    public static bool TryLoad(IDataManager dataManager, IPluginLog pluginLog, out ShopDataSheets sheets)
+    public static bool TryLoad(IDataManager dataManager, IPluginLog pluginLog, out ShopDataSheets sheets, CancellationToken cancellationToken)
     {
         sheets = null!;
 
+        cancellationToken.ThrowIfCancellationRequested();
         var itemSheet = dataManager.GetExcelSheet<Item>();
+        cancellationToken.ThrowIfCancellationRequested();
         var gilShopSheet = dataManager.GetExcelSheet<GilShop>();
+        cancellationToken.ThrowIfCancellationRequested();
         var specialShopSheet = dataManager.GetExcelSheet<SpecialShop>();
+        cancellationToken.ThrowIfCancellationRequested();
+        var topicSelectSheet = dataManager.GetExcelSheet<TopicSelect>();
+        cancellationToken.ThrowIfCancellationRequested();
         var npcBaseSheet = dataManager.GetExcelSheet<ENpcBase>();
+        cancellationToken.ThrowIfCancellationRequested();
         var npcResidentSheet = dataManager.GetExcelSheet<ENpcResident>();
+        cancellationToken.ThrowIfCancellationRequested();
         var levelSheet = dataManager.GetExcelSheet<Level>();
+        cancellationToken.ThrowIfCancellationRequested();
         var territorySheet = dataManager.GetExcelSheet<TerritoryType>();
+        cancellationToken.ThrowIfCancellationRequested();
         var mapSheet = dataManager.GetExcelSheet<Map>();
 
-        pluginLog.Information($"シート取得: Item={itemSheet != null}, GilShop={gilShopSheet != null}, SpecialShop={specialShopSheet != null}, ENpcBase={npcBaseSheet != null}");
+        pluginLog.Debug($"シート取得: Item={itemSheet != null}, GilShop={gilShopSheet != null}, SpecialShop={specialShopSheet != null}, ENpcBase={npcBaseSheet != null}");
 
-        if (itemSheet == null || gilShopSheet == null || specialShopSheet == null
+        if (itemSheet == null || gilShopSheet == null || specialShopSheet == null || topicSelectSheet == null
             || npcBaseSheet == null || npcResidentSheet == null
             || levelSheet == null || territorySheet == null || mapSheet == null)
         {
@@ -66,6 +79,7 @@ internal sealed class ShopDataSheets
             itemSheet,
             gilShopSheet,
             specialShopSheet,
+            topicSelectSheet,
             npcBaseSheet,
             npcResidentSheet,
             levelSheet,

@@ -6,6 +6,8 @@ namespace XivMiniUtil;
 
 public sealed partial class Configuration
 {
+    public bool DevModeEnabled { get; set; } = false;
+
     // マテリア精製設定
     public bool MateriaExtractEnabled { get; set; } = false;
     public bool MateriaFeatureEnabled { get; set; } = true;
@@ -24,7 +26,8 @@ public sealed partial class Configuration
     public bool ShopSearchEchoEnabled { get; set; } = true;
     public bool ShopSearchWindowEnabled { get; set; } = true;
     public bool ShopSearchAutoTeleportEnabled { get; set; } = false;
-    public List<uint> ShopSearchAreaPriority { get; set; } = new();
+    [Newtonsoft.Json.JsonProperty(ObjectCreationHandling = Newtonsoft.Json.ObjectCreationHandling.Replace)]
+    public List<uint> ShopSearchAreaPriority { get; set; } = DefaultShopSearchAreaPriority.ToList();
     public bool ShopDataVerboseLogging { get; set; } = false;
     public bool UniversalisShowTopThreeListings { get; set; } = false;
     public bool UniversalisSearchRegionWide { get; set; } = false;
@@ -42,8 +45,8 @@ public sealed partial class Configuration
     public static IReadOnlyList<uint> DefaultShopSearchAreaPriority => new List<uint>
     {
         // デフォルト: 三大都市優先
-        128,  // リムサ・ロミンサ：下甲板層
-        129,  // リムサ・ロミンサ：上甲板層
+        128,  // リムサ・ロミンサ：上甲板層
+        129,  // リムサ・ロミンサ：下甲板層
         130,  // ウルダハ：ナル回廊
         131,  // ウルダハ：ザル回廊
         132,  // グリダニア：新市街
@@ -60,56 +63,75 @@ public sealed partial class Configuration
     {
         MateriaExtractEnabled = source.MateriaExtractEnabled;
         MateriaFeatureEnabled = source.MateriaFeatureEnabled;
-        DesynthMinLevel = Math.Clamp(source.DesynthMinLevel, 1, 999);
-        DesynthMaxLevel = Math.Clamp(source.DesynthMaxLevel, 1, 999);
+        DesynthMinLevel = source.DesynthMinLevel;
+        DesynthMaxLevel = source.DesynthMaxLevel;
         DesynthJobCondition = source.DesynthJobCondition;
         DesynthWarningEnabled = source.DesynthWarningEnabled;
         DesynthWarningThreshold = Math.Clamp(source.DesynthWarningThreshold, 1, 999);
-        DesynthTargetMode = source.DesynthTargetMode;
-        DesynthTargetCount = Math.Clamp(source.DesynthTargetCount, 1, 999);
+        DesynthTargetMode = NormalizeDesynthTargetMode(source.DesynthTargetMode);
+        DesynthTargetCount = Enum.IsDefined(source.DesynthTargetMode) ? Math.Clamp(source.DesynthTargetCount, 1, 999) : 1;
         DesynthFeatureEnabled = source.DesynthFeatureEnabled;
         ShopSearchEchoEnabled = source.ShopSearchEchoEnabled;
         ShopSearchWindowEnabled = source.ShopSearchWindowEnabled;
         ShopSearchAutoTeleportEnabled = source.ShopSearchAutoTeleportEnabled;
         ShopSearchAreaPriority = source.ShopSearchAreaPriority?.ToList() ?? DefaultShopSearchAreaPriority.ToList();
+        DevModeEnabled = source.DevModeEnabled;
         ShopDataVerboseLogging = source.ShopDataVerboseLogging;
         UniversalisShowTopThreeListings = source.UniversalisShowTopThreeListings;
         UniversalisSearchRegionWide = source.UniversalisSearchRegionWide;
         SubmarineTrackerEnabled = source.SubmarineTrackerEnabled;
-        DiscordWebhookUrl = source.DiscordWebhookUrl;
+        DiscordWebhookUrl = source.DiscordWebhookUrl ?? string.Empty;
         SubmarineNotificationEnabled = source.SubmarineNotificationEnabled;
         NotificationRateLimitRetryMax = Math.Clamp(source.NotificationRateLimitRetryMax, 0, 10);
     }
 
     private bool NormalizeCoreFeatureSettings()
     {
-        var changed = false;
+        var changed = NormalizeDesynthLevelRange();
 
-        DesynthMinLevel = Clamp(DesynthMinLevel, 1, 999, out var minLevelChanged);
-        DesynthMaxLevel = Clamp(DesynthMaxLevel, 1, 999, out var maxLevelChanged);
         DesynthWarningThreshold = Clamp(DesynthWarningThreshold, 1, 999, out var warningThresholdChanged);
         DesynthTargetCount = Clamp(DesynthTargetCount, 1, 999, out var targetCountChanged);
         NotificationRateLimitRetryMax = Clamp(NotificationRateLimitRetryMax, 0, 10, out var retryCountChanged);
         DutyReadySoundDurationSeconds = Clamp(DutyReadySoundDurationSeconds, 3, 30, out var dutyReadyDurationChanged);
-        changed |= minLevelChanged;
-        changed |= maxLevelChanged;
         changed |= warningThresholdChanged;
         changed |= targetCountChanged;
         changed |= retryCountChanged;
         changed |= dutyReadyDurationChanged;
 
-        if (DesynthMinLevel > DesynthMaxLevel)
-        {
-            (DesynthMinLevel, DesynthMaxLevel) = (DesynthMaxLevel, DesynthMinLevel);
-            changed = true;
-        }
-
-        if (ShopSearchAreaPriority == null || ShopSearchAreaPriority.Count == 0)
+        if (ShopSearchAreaPriority == null)
         {
             ShopSearchAreaPriority = DefaultShopSearchAreaPriority.ToList();
             changed = true;
         }
 
+        if (!Enum.IsDefined(DesynthTargetMode))
+        {
+            DesynthTargetMode = NormalizeDesynthTargetMode(DesynthTargetMode);
+            DesynthTargetCount = 1;
+            changed = true;
+        }
+
+        if (DiscordWebhookUrl == null)
+        {
+            DiscordWebhookUrl = string.Empty;
+            changed = true;
+        }
+
         return changed;
     }
+
+    internal bool NormalizeDesynthLevelRange()
+    {
+        var min = Math.Clamp(DesynthMinLevel, 1, 999);
+        var max = Math.Clamp(DesynthMaxLevel, 1, 999);
+        var normalizedMin = Math.Min(min, max);
+        var normalizedMax = Math.Max(min, max);
+        var changed = DesynthMinLevel != normalizedMin || DesynthMaxLevel != normalizedMax;
+        DesynthMinLevel = normalizedMin;
+        DesynthMaxLevel = normalizedMax;
+        return changed;
+    }
+
+    private static DesynthTargetMode NormalizeDesynthTargetMode(DesynthTargetMode mode) =>
+        Enum.IsDefined(mode) ? mode : DesynthTargetMode.Count;
 }

@@ -29,10 +29,10 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
     ];
 
     private const int MaxAttempts = 3;
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(250);
-    private static readonly TimeSpan BlockedDelay = TimeSpan.FromMilliseconds(500);
-    private static readonly TimeSpan BetweenActionsDelay = TimeSpan.FromMilliseconds(750);
+    private const long RequestTimeout = 5_000;
+    private const long RetryDelay = 250;
+    private const long BlockedDelay = 500;
+    private const long BetweenActionsDelay = 750;
 
     private readonly IFramework _framework;
     private readonly ICondition _condition;
@@ -48,20 +48,19 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
     private readonly AddonStateTracker _addonStateTracker;
     private readonly MateriaRetrievalQueue _queue = new();
     private readonly IAddonLifecycle.AddonEventDelegate _addonLifecycleHandler;
-    private readonly HashSet<string> _visibleAddonNames = new(StringComparer.Ordinal);
 
     private MateriaRetrievalRunState _runState = MateriaRetrievalRunState.Idle;
     private MateriaRetrievalBatchPreview? _pendingBatchPreview;
     private IDisposable? _extractPauseLease;
-    private DateTime _nextActionAt = DateTime.UtcNow;
-    private DateTime _requestDeadline = DateTime.MinValue;
+    private long _nextActionAt;
+    private long _requestDeadline;
+    private long? _occupiedDeadline;
+    private bool _watchingUnexpectedAddons;
+    private string? _unexpectedAddon;
+    private readonly MateriaRetrievalDialogGuard _dialogGuard = new();
     private bool _requestWaiting;
-    private bool _retrievalDialogObserved;
     private bool _retrievalDialogConfirmationSubmitted;
-    private HashSet<string> _requestBaselineAddonNames = [];
     private bool _requestNoChangeLogged;
-    private bool _unverifiedAddonObserved;
-    private string? _unverifiedAddonName;
     private bool _disposed;
     private string? _lastMessage;
 
@@ -94,12 +93,14 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         _addonLifecycleHandler = OnAddonLifecycleEvent;
 
         _framework.Update += OnFrameworkUpdate;
-        _addonLifecycle.RegisterListener(AddonEvent.PreShow, _addonLifecycleHandler);
-        _addonLifecycle.RegisterListener(AddonEvent.PreDraw, _addonLifecycleHandler);
-        _addonLifecycle.RegisterListener(AddonEvent.PreHide, _addonLifecycleHandler);
-        _addonLifecycle.RegisterListener(AddonEvent.PreFinalize, _addonLifecycleHandler);
+        _addonLifecycle.RegisterListener(AddonEvent.PreShow, [GameUiConstants.MateriaRetrieveDialogAddonName], _addonLifecycleHandler);
+        _addonLifecycle.RegisterListener(AddonEvent.PreSetup, [GameUiConstants.MateriaRetrieveDialogAddonName], _addonLifecycleHandler);
+        _addonLifecycle.RegisterListener(AddonEvent.PostSetup, [GameUiConstants.MateriaRetrieveDialogAddonName], _addonLifecycleHandler);
+        _addonLifecycle.RegisterListener(AddonEvent.PreHide, [GameUiConstants.MateriaRetrieveDialogAddonName], _addonLifecycleHandler);
+        _addonLifecycle.RegisterListener(AddonEvent.PreFinalize, [GameUiConstants.MateriaRetrieveDialogAddonName], _addonLifecycleHandler);
         _contextMenu.OnMenuOpened += OnMenuOpened;
         _clientState.Logout += OnLogout;
+        _clientState.TerritoryChanged += OnTerritoryChanged;
     }
 
     public MateriaRetrievalRunState RunState => _runState;
@@ -145,8 +146,21 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         }
     }
 
+    public void SyncFromConfiguration()
+    {
+        if (!_configuration.MateriaFeatureEnabled)
+        {
+            _pendingBatchPreview = null;
+            if (IsProcessing || _extractPauseLease != null)
+            {
+                AbortRun("機能が無効になったため回収を停止しました。", "機能無効のため回収を停止しました。");
+            }
+        }
+    }
+
     public void Stop()
     {
+        _pendingBatchPreview = null;
         if (!IsProcessing && _extractPauseLease == null)
         {
             return;
@@ -216,7 +230,7 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         foreach (var containerType in HandInventoryContainers)
         {
             var container = manager->GetInventoryContainer(containerType);
-            if (container == null)
+            if (container == null || !container->IsLoaded)
             {
                 AddBatchRejection(
                     rejectedByReason,
@@ -236,7 +250,7 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
             for (var slot = 0; slot < container->Size; slot++)
             {
                 var item = container->GetInventorySlot(slot);
-                if (item == null || item->ItemId == 0)
+                if (item == null || item->IsSymbolic || item->ItemId == 0)
                 {
                     continue;
                 }
@@ -343,8 +357,8 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
                 return new MateriaRetrievalBatchQueueResult(false, 0, preview.DuplicateCount + appendedBatch.DuplicateCount, message);
             }
 
-            _runState = MateriaRetrievalRunState.Running;
-            _nextActionAt = DateTime.UtcNow;
+            BeginRun();
+            _nextActionAt = Environment.TickCount64;
             var startedMessage = $"手持ちの装着マテリア回収を開始しました（追加 {appendedBatch.AddedCount}件）。";
             SetLastMessage(startedMessage);
             _pluginLog.Information("装着マテリア一括回収を開始: {0}件", appendedBatch.AddedCount);
@@ -361,12 +375,14 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
     public void Dispose()
     {
         _framework.Update -= OnFrameworkUpdate;
-        _addonLifecycle.UnregisterListener(AddonEvent.PreShow, _addonLifecycleHandler);
-        _addonLifecycle.UnregisterListener(AddonEvent.PreDraw, _addonLifecycleHandler);
-        _addonLifecycle.UnregisterListener(AddonEvent.PreHide, _addonLifecycleHandler);
-        _addonLifecycle.UnregisterListener(AddonEvent.PreFinalize, _addonLifecycleHandler);
+        _addonLifecycle.UnregisterListener(AddonEvent.PreShow, [GameUiConstants.MateriaRetrieveDialogAddonName], _addonLifecycleHandler);
+        _addonLifecycle.UnregisterListener(AddonEvent.PreSetup, [GameUiConstants.MateriaRetrieveDialogAddonName], _addonLifecycleHandler);
+        _addonLifecycle.UnregisterListener(AddonEvent.PostSetup, [GameUiConstants.MateriaRetrieveDialogAddonName], _addonLifecycleHandler);
+        _addonLifecycle.UnregisterListener(AddonEvent.PreHide, [GameUiConstants.MateriaRetrieveDialogAddonName], _addonLifecycleHandler);
+        _addonLifecycle.UnregisterListener(AddonEvent.PreFinalize, [GameUiConstants.MateriaRetrieveDialogAddonName], _addonLifecycleHandler);
         _contextMenu.OnMenuOpened -= OnMenuOpened;
         _clientState.Logout -= OnLogout;
+        _clientState.TerritoryChanged -= OnTerritoryChanged;
         _disposed = true;
 
         try
@@ -477,8 +493,8 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
                 return;
             }
 
-            _runState = MateriaRetrievalRunState.Running;
-            _nextActionAt = DateTime.UtcNow;
+            BeginRun();
+            _nextActionAt = Environment.TickCount64;
             _lastMessage = null;
             _pluginLog.Information("装着マテリア回収を開始: {0} ({1}:{2})", queueItem.DisplayName, queueItem.InventoryType, queueItem.Slot);
         }
@@ -489,12 +505,44 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         }
     }
 
+    private void BeginRun()
+    {
+        ClearRequestState();
+        _occupiedDeadline = null;
+        _unexpectedAddon = null;
+        _watchingUnexpectedAddons = false;
+        _runState = MateriaRetrievalRunState.Running;
+        _addonLifecycle.RegisterListener(AddonEvent.PreShow, OnUnexpectedAddonShow);
+    }
+
+    private void EndRun()
+    {
+        _addonLifecycle.UnregisterListener(AddonEvent.PreShow, OnUnexpectedAddonShow);
+        _watchingUnexpectedAddons = false;
+        _occupiedDeadline = null;
+        _dialogGuard.EndRun();
+        ClearRequestState();
+        ReleaseExtractionPause();
+    }
+
+    private void OnTerritoryChanged(uint territory)
+    {
+        _pendingBatchPreview = null;
+        if (IsProcessing)
+        {
+            AbortRun("エリアが変わったため回収を中止しました。", "エリアが変わったため回収を中止しました。");
+        }
+    }
+
     private void OnLogout(int type, int code)
     {
+        _pendingBatchPreview = null;
         if (IsProcessing || _extractPauseLease != null)
         {
             AbortRun("ログアウトのため回収を中止しました。", "ログアウトのため回収を中止しました。");
         }
+
+        _dialogGuard.Reset();
     }
 
     private void OnFrameworkUpdate(IFramework framework)
@@ -529,7 +577,19 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
                 return;
             }
 
-            var now = DateTime.UtcNow;
+            if (_condition[ConditionFlag.BetweenAreas])
+            {
+                AbortRun("エリア移動中のため停止しました。", "エリア移動中のため回収を停止しました。");
+                return;
+            }
+
+            if (_unexpectedAddon != null)
+            {
+                FailRun($"回収要求後に別の画面が開きました: {_unexpectedAddon}", "予期しない画面が開いたため回収を停止しました。");
+                return;
+            }
+
+            var now = Environment.TickCount64;
             if (now < _nextActionAt)
             {
                 return;
@@ -548,21 +608,6 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
             if (retrievalDialogVisible && !_requestWaiting)
             {
                 FailRun("回収要求に紐づかない回収確認ダイアログを検出しました。", "未所有の回収確認を操作せず停止しました。");
-                return;
-            }
-
-            if (_condition[ConditionFlag.BetweenAreas])
-            {
-                FailRun("エリア移動中のため停止しました。", "エリア移動中のため回収を停止しました。");
-                return;
-            }
-
-            if (_requestWaiting && _unverifiedAddonObserved)
-            {
-                var addonName = _unverifiedAddonName ?? "unknown";
-                FailRun(
-                    $"回収要求後に未検証のアドオン {addonName} を検出しました。確認UIの型・callbackが未検証のため全キューを停止しました。",
-                    "未検証の回収UIを検出したため回収を停止しました。");
                 return;
             }
 
@@ -589,7 +634,7 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
     }
 
     private void RequestCurrent(
-        DateTime now,
+        long now,
         bool materializeVisible,
         bool materializeDialogVisible,
         bool retrievalDialogVisible)
@@ -603,11 +648,17 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
 
         if (_condition[ConditionFlag.Occupied])
         {
-            _nextActionAt = now.Add(BlockedDelay);
-            _pluginLog.Debug("[Retrieval] Occupied待機中 item={0}", current.DisplayName);
+            if (OccupiedWaitExpired(ref _occupiedDeadline, now))
+            {
+                FailRun("占有状態が5秒間続いたため停止しました。", "占有状態が続いたため回収を停止しました。");
+                return;
+            }
+
+            _nextActionAt = now + BlockedDelay;
             return;
         }
 
+        _occupiedDeadline = null;
         if (!MateriaRetrievalSafety.CanIssueRequest(
                 false,
                 _condition[ConditionFlag.BetweenAreas],
@@ -615,7 +666,7 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
                 materializeDialogVisible,
                 retrievalDialogVisible))
         {
-            _nextActionAt = now.Add(BlockedDelay);
+            _nextActionAt = now + BlockedDelay;
             return;
         }
 
@@ -662,19 +713,21 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
             return;
         }
 
+        ClearRequestState();
+        if (!_dialogGuard.TryIssue(current.InventoryType, current.Slot, current.ItemId))
+        {
+            FailRun("前の回収要求の確認が残っています。", "前の回収確認を解消できないため停止しました。");
+            return;
+        }
+
         current.RecordAttempt(DateTimeOffset.UtcNow, materiaCount, itemIdentity);
-        _requestBaselineAddonNames = new(_visibleAddonNames);
-        _requestNoChangeLogged = false;
-        _unverifiedAddonObserved = false;
-        _unverifiedAddonName = null;
-        _retrievalDialogObserved = false;
-        _retrievalDialogConfirmationSubmitted = false;
+        _watchingUnexpectedAddons = true;
         _requestWaiting = true;
-        _requestDeadline = now.Add(RequestTimeout);
+        _requestDeadline = now + RequestTimeout;
         // 回収要求はAPI 15のEventFramework経由で、対象ポインタはこの呼び出し中だけ保持する。
         eventFramework->MaterializeItem(item, MaterializeEntryId.Retrieve);
 
-        _nextActionAt = now.Add(TimeSpan.FromMilliseconds(100));
+        _nextActionAt = now + 100;
         _pluginLog.Information(
             "[Retrieval] request item={0} container={1} slot={2} itemId={3} materia={4} attempt={5} entry=Retrieve " +
             "behavior=owned-request observation=count-decrease-after-confirmation confirmation=owned-gated",
@@ -686,7 +739,7 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
             current.Attempts);
     }
 
-    private void ProcessWaiting(DateTime now, bool retrievalDialogVisible)
+    private void ProcessWaiting(long now, bool retrievalDialogVisible)
     {
         var current = _queue.CurrentItem;
         if (current == null)
@@ -704,19 +757,27 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
                 out var itemIdentity,
                 out var reason))
         {
-            FailCurrent(reason);
+            FailRun(reason, "回収中の装備が変化したため停止しました。");
             return;
         }
 
         if (!itemSheetAvailable || current.ItemId == 0)
         {
-            FailCurrent("回収対象のシート情報が不正です。");
+            FailRun("回収対象のシート情報が不正です。", "回収対象を照合できないため停止しました。");
+            return;
+        }
+
+        if (_dialogGuard.Closed && !_retrievalDialogConfirmationSubmitted)
+        {
+            FailRun("確定前に回収確認ダイアログが閉じたため停止しました。", "回収確認が閉じたため停止しました。");
             return;
         }
 
         if (retrievalDialogVisible)
         {
-            if (!_retrievalDialogObserved)
+            if (!_dialogGuard.Observed
+                || !_gameUiService.TryGetAddonInfo(GameUiConstants.MateriaRetrieveDialogAddonName, out var addon, out _)
+                || !_dialogGuard.Owns(addon))
             {
                 if (now >= _requestDeadline)
                 {
@@ -726,7 +787,7 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
                 }
                 else
                 {
-                    _nextActionAt = now.Add(TimeSpan.FromMilliseconds(100));
+                    _nextActionAt = now + 100;
                 }
 
                 return;
@@ -735,26 +796,43 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
             if (MateriaRetrievalSafety.CanConfirmRetrievalDialog(
                     _requestWaiting,
                     true,
-                    _retrievalDialogObserved,
+                    _dialogGuard.Owns(addon),
                     _retrievalDialogConfirmationSubmitted))
             {
-                if (!_gameUiService.TryConfirmMateriaRetrieveDialog())
+                if (now >= _requestDeadline || materiaCount != current.LastMateriaCount
+                    || !current.MatchesCurrentPreRequestIdentity(itemIdentity))
                 {
-                    FailRun("回収確認ダイアログの確定に失敗しました。", "回収確認を安全に確定できないため停止しました。");
+                    FailRun("回収対象のマテリア状態または確認期限が変化しました。", "回収対象を照合できないため停止しました。");
+                    return;
+                }
+
+                if (!_gameUiService.TryConfirmMateriaRetrieveDialog(addon, _dialogGuard, current.DisplayName))
+                {
+                    FailRun("回収確認の対象を照合できないか、確定に失敗しました。", "自動回収を停止しました。対象を確認して手動で操作してください。");
                     return;
                 }
 
                 _retrievalDialogConfirmationSubmitted = true;
-                _nextActionAt = now.Add(TimeSpan.FromMilliseconds(100));
+                _nextActionAt = now + 100;
                 _pluginLog.Information("[Retrieval] confirmation submitted item={0}", current.DisplayName);
                 return;
             }
         }
 
-        var observation = _queue.ObserveCurrentState(itemIdentity, materiaCount);
+        if (_retrievalDialogConfirmationSubmitted && retrievalDialogVisible)
+        {
+            if (now >= _requestDeadline)
+            {
+                FailRun("回収確認が閉じませんでした。", "回収結果を確認できないため停止しました。");
+            }
+
+            return;
+        }
+
+        var observation = _queue.ObserveCurrentState(itemIdentity, materiaCount, _retrievalDialogConfirmationSubmitted);
         if (observation is MateriaRetrievalObservation.Increased or MateriaRetrievalObservation.Invalid)
         {
-            FailCurrent("回収中の対象状態を安全に判定できませんでした。");
+            FailRun("回収中の対象状態を安全に判定できませんでした。", "装備またはマテリアの変化が確定操作と一致しないため停止しました。");
             return;
         }
 
@@ -778,40 +856,27 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
 
         if (now < _requestDeadline)
         {
-            _nextActionAt = now.Add(TimeSpan.FromMilliseconds(100));
+            _nextActionAt = now + 100;
             return;
         }
 
-        if (!MateriaRetrievalSafety.CanRetryAfterTimeout(
-                _condition[ConditionFlag.Occupied],
-                _unverifiedAddonObserved,
-                current.Attempts,
-                MaxAttempts))
+        if (_retrievalDialogConfirmationSubmitted || _dialogGuard.Observed)
+        {
+            FailRun("確定した回収の結果を期限内に確認できませんでした。", "回収結果を確認できないため停止しました。");
+            return;
+        }
+
+        if (!MateriaRetrievalSafety.CanRetryAfterTimeout(_condition[ConditionFlag.Occupied], _unexpectedAddon != null, current.Attempts, MaxAttempts))
         {
             var timeoutReason = _condition[ConditionFlag.Occupied]
                 ? "5秒以内に回収結果を確認できず、占有状態のため停止しました。"
                 : "5秒以内に回収結果を確認できず、試行上限に達しました。";
-            if (_unverifiedAddonObserved)
-            {
-                FailRun(
-                    $"要求後もマテリア数の変化を確認できず、未検証アドオン {_unverifiedAddonName ?? "unknown"} の確認UIを操作せず全キューを停止しました。",
-                    "未検証の回収確認UIを操作せず回収を停止しました。");
-            }
-            else
-            {
-                FailCurrent(timeoutReason);
-            }
+            FailRun(timeoutReason, "回収の応答を確認できないため停止しました。");
             return;
         }
 
-        _requestWaiting = false;
-        _requestNoChangeLogged = false;
-        _unverifiedAddonObserved = false;
-        _unverifiedAddonName = null;
-        _retrievalDialogObserved = false;
-        _retrievalDialogConfirmationSubmitted = false;
-        _requestBaselineAddonNames.Clear();
-        _nextActionAt = now.Add(RetryDelay);
+        ClearRequestState();
+        _nextActionAt = now + RetryDelay;
         _pluginLog.Warning(
             "[Retrieval] timeout retry item={0} attempts={1}/{2} lastMateria={3} " +
             "behavior=owned-request observation=count-decrease-after-confirmation confirmation=owned-gated",
@@ -838,6 +903,12 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         if (materializeVisible || materializeDialogVisible)
         {
             reason = "マテリア精製UIが開いているため回収を開始できません。";
+            return false;
+        }
+
+        if (_dialogGuard.HasAbandonedRequests)
+        {
+            reason = "前回の回収確認が未解決です。遅れて表示された場合は閉じてください。解消しない場合は再ログインしてください。";
             return false;
         }
 
@@ -884,10 +955,10 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         _queue.MarkCurrentFailed(reason);
         ClearRequestState();
         SetLastMessage($"回収失敗: {current.DisplayName} / {reason}");
-        ScheduleNextOrComplete(DateTime.UtcNow);
+        ScheduleNextOrComplete(Environment.TickCount64);
     }
 
-    private void ScheduleNextOrComplete(DateTime now)
+    private void ScheduleNextOrComplete(long now)
     {
         if (_queue.PendingCount == 0 && _queue.CurrentItem == null)
         {
@@ -895,12 +966,11 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
             return;
         }
 
-        _nextActionAt = now.Add(BetweenActionsDelay);
+        _nextActionAt = now + BetweenActionsDelay;
     }
 
     private void CompleteRun()
     {
-        ClearRequestState();
         _runState = _queue.FailureCount == 0
             ? MateriaRetrievalRunState.Completed
             : MateriaRetrievalRunState.Failed;
@@ -912,7 +982,7 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
             _runState,
             _queue.SuccessCount,
             _queue.FailureCount);
-        ReleaseExtractionPause();
+        EndRun();
     }
 
     private void FailRun(string reason, string userMessage)
@@ -923,21 +993,19 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         }
 
         _queue.MarkAllFailed(reason);
-        ClearRequestState();
         _runState = MateriaRetrievalRunState.Failed;
         SetLastMessage(userMessage);
         _pluginLog.Warning("[Retrieval] run failed: {0}", reason);
-        ReleaseExtractionPause();
+        EndRun();
     }
 
     private void AbortRun(string reason, string userMessage)
     {
         _queue.MarkAllAborted(reason);
-        ClearRequestState();
         _runState = MateriaRetrievalRunState.Aborted;
         SetLastMessage(userMessage);
         _pluginLog.Information("[Retrieval] run aborted: {0}", reason);
-        ReleaseExtractionPause();
+        EndRun();
     }
 
     private void ReleaseExtractionPause()
@@ -962,63 +1030,47 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
     private void ClearRequestState()
     {
         _requestWaiting = false;
-        _requestDeadline = DateTime.MinValue;
-        _requestBaselineAddonNames.Clear();
+        _requestDeadline = 0;
         _requestNoChangeLogged = false;
-        _unverifiedAddonObserved = false;
-        _unverifiedAddonName = null;
-        _retrievalDialogObserved = false;
         _retrievalDialogConfirmationSubmitted = false;
+    }
+
+    internal static bool OccupiedWaitExpired(ref long? deadline, long now)
+    {
+        deadline ??= now + RequestTimeout;
+        return now >= deadline;
+    }
+
+    private void OnUnexpectedAddonShow(AddonEvent addonEvent, AddonArgs args)
+    {
+        if (_watchingUnexpectedAddons && IsProcessing && args.AddonName != GameUiConstants.MateriaRetrieveDialogAddonName)
+        {
+            _unexpectedAddon ??= args.AddonName;
+        }
     }
 
     private void OnAddonLifecycleEvent(AddonEvent addonEvent, AddonArgs args)
     {
-        var addonName = args.AddonName;
-        if (string.IsNullOrWhiteSpace(addonName))
+        if (addonEvent is AddonEvent.PreHide or AddonEvent.PreFinalize)
         {
+            _dialogGuard.Close(args.Addon);
             return;
         }
 
-        if ((addonEvent is AddonEvent.PreShow or AddonEvent.PreDraw)
-            && _requestWaiting
-            && string.Equals(addonName, GameUiConstants.MateriaRetrieveDialogAddonName, StringComparison.Ordinal))
+        if (addonEvent == AddonEvent.PreSetup)
         {
-            if (!_retrievalDialogObserved)
+            if (_dialogGuard.Owns(args.Addon))
             {
-                _pluginLog.Information(
-                    "[Retrieval] owned confirmation dialog observed item={0}",
-                    _queue.CurrentItem?.DisplayName ?? "unknown");
+                _dialogGuard.EndRun();
+                _unexpectedAddon = args.AddonName;
             }
-
-            _retrievalDialogObserved = true;
+            return;
         }
 
-        if ((addonEvent is AddonEvent.PreShow or AddonEvent.PreDraw)
-            && _requestWaiting
-            && !_requestBaselineAddonNames.Contains(addonName)
-            && !string.Equals(addonName, GameUiConstants.MaterializeAddonName, StringComparison.Ordinal)
-            && !string.Equals(addonName, GameUiConstants.MaterializeDialogAddonName, StringComparison.Ordinal)
-            && !string.Equals(addonName, GameUiConstants.MateriaRetrieveDialogAddonName, StringComparison.Ordinal))
-        {
-            if (!_unverifiedAddonObserved)
-            {
-                _pluginLog.Warning(
-                    "[Retrieval] post-request addon observed addon={0} behavior=unknown observation=addon-lifecycle confirmation=disabled-unverified",
-                    addonName);
-            }
-
-            _unverifiedAddonObserved = true;
-            _unverifiedAddonName ??= addonName;
-        }
-
-        if (addonEvent is AddonEvent.PreShow or AddonEvent.PreDraw)
-        {
-            _visibleAddonNames.Add(addonName);
-        }
-        else if (addonEvent is AddonEvent.PreHide or AddonEvent.PreFinalize)
-        {
-            _visibleAddonNames.Remove(addonName);
-        }
+        var waiting = IsProcessing && _requestWaiting;
+        _dialogGuard.Observe(args.Addon, waiting);
+        if (IsProcessing && (!waiting || _dialogGuard.HasAbandonedRequests))
+            _unexpectedAddon ??= args.AddonName;
     }
 
     private bool IsPlayerLoggedIn()
@@ -1037,10 +1089,9 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         int materiaCount,
         string reason)
     {
-        var now = DateTime.UtcNow;
-        var materializeState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeAddonName, now);
-        var materializeDialogState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeDialogAddonName, now);
-        var retrievalDialogState = _addonStateTracker.GetSnapshot(GameUiConstants.MateriaRetrieveDialogAddonName, now);
+        var materializeState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeAddonName);
+        var materializeDialogState = _addonStateTracker.GetSnapshot(GameUiConstants.MaterializeDialogAddonName);
+        var retrievalDialogState = _addonStateTracker.GetSnapshot(GameUiConstants.MateriaRetrieveDialogAddonName);
 
         _pluginLog.Debug(
             "[Retrieval] observe item={0} observation={1} reason={2} materia={3} " +
@@ -1220,7 +1271,7 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         }
 
         var container = manager->GetInventoryContainer(containerType);
-        if (container == null)
+        if (container == null || !container->IsLoaded)
         {
             return RejectCandidate(
                 MateriaRetrievalCandidateRejectionReason.ContainerUnavailable,
@@ -1239,7 +1290,7 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         }
 
         var item = container->GetInventorySlot(slot);
-        if (item == null)
+        if (item == null || item->IsSymbolic)
         {
             return RejectCandidate(
                 MateriaRetrievalCandidateRejectionReason.TargetUnavailable,
@@ -1479,14 +1530,14 @@ public sealed unsafe class MateriaRetrievalService : IDisposable
         }
 
         var container = manager->GetInventoryContainer(expected.InventoryType);
-        if (container == null || expected.Slot < 0 || expected.Slot >= container->Size)
+        if (container == null || !container->IsLoaded || expected.Slot < 0 || expected.Slot >= container->Size)
         {
             reason = "対象コンテナまたはスロットが存在しません。";
             return false;
         }
 
         item = container->GetInventorySlot(expected.Slot);
-        if (item == null || item->ItemId == 0)
+        if (item == null || item->IsSymbolic || item->ItemId == 0)
         {
             reason = "回収対象が消失しました。";
             return false;

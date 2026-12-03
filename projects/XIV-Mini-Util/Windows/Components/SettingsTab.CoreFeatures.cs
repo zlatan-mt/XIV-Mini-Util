@@ -9,27 +9,46 @@ namespace XivMiniUtil.Windows.Components;
 
 public sealed partial class SettingsTab
 {
+    private int? _desynthMinLevelDraft;
+    private int? _desynthMaxLevelDraft;
+
     private void DrawDesynthSettings()
     {
-        ImGui.Text("分解設定");
-        ImGui.Separator();
-        if (!_desynthFeatureEnabled)
+        var materiaEnabled = _configuration.MateriaFeatureEnabled;
+        if (ImGui.Checkbox("マテリア機能を有効化", ref materiaEnabled))
         {
-            ImGui.Text("現在は無効中です。");
-            ImGui.BeginDisabled();
-        }
-
-        var minLevel = _configuration.DesynthMinLevel;
-        var maxLevel = _configuration.DesynthMaxLevel;
-        if (ImGui.InputInt("最小レベル", ref minLevel))
-        {
-            _configuration.DesynthMinLevel = Math.Clamp(minLevel, 1, 999);
+            _configuration.MateriaFeatureEnabled = materiaEnabled;
+            _materiaExtractService.SyncFromConfiguration();
+            _materiaRetrievalService.SyncFromConfiguration();
             _configuration.Save();
         }
 
-        if (ImGui.InputInt("最大レベル", ref maxLevel))
+        ImGui.Separator();
+        var desynthEnabled = _configuration.DesynthFeatureEnabled;
+        if (ImGui.Checkbox("分解機能を有効化", ref desynthEnabled))
         {
-            _configuration.DesynthMaxLevel = Math.Clamp(maxLevel, 1, 999);
+            _configuration.DesynthFeatureEnabled = desynthEnabled;
+            if (!desynthEnabled)
+            {
+                _desynthMinLevelDraft = null;
+                _desynthMaxLevelDraft = null;
+                _desynthService.Stop();
+            }
+            _configuration.Save();
+        }
+
+        ImGui.BeginDisabled(!desynthEnabled);
+        if (InputLevel("最小レベル", _configuration.DesynthMinLevel, ref _desynthMinLevelDraft, out var minLevel) && desynthEnabled)
+        {
+            _configuration.DesynthMinLevel = minLevel;
+            _configuration.NormalizeDesynthLevelRange();
+            _configuration.Save();
+        }
+
+        if (InputLevel("最大レベル", _configuration.DesynthMaxLevel, ref _desynthMaxLevelDraft, out var maxLevel) && desynthEnabled)
+        {
+            _configuration.DesynthMaxLevel = maxLevel;
+            _configuration.NormalizeDesynthLevelRange();
             _configuration.Save();
         }
 
@@ -87,10 +106,16 @@ public sealed partial class SettingsTab
             _configuration.Save();
         }
 
-        if (!_desynthFeatureEnabled)
-        {
-            ImGui.EndDisabled();
-        }
+        ImGui.EndDisabled();
+    }
+
+    private static bool InputLevel(string label, int current, ref int? draft, out int value)
+    {
+        value = draft ?? current;
+        var edited = ImGui.InputInt(label, ref value);
+        var active = ImGui.IsItemActive();
+        draft = active ? value : null;
+        return value != current && (ImGui.IsItemDeactivatedAfterEdit() || (edited && !active));
     }
 
     private void DrawSubmarineSettings()
@@ -176,45 +201,6 @@ public sealed partial class SettingsTab
         {
             _dutyReadyNotificationService.StopNotification();
         }
-    }
-
-    private void DrawChecklistSettings()
-    {
-        ImGui.Text("日課チェックリスト");
-        ImGui.Separator();
-
-        var checklistEnabled = _configuration.ChecklistFeatureEnabled;
-        if (ImGui.Checkbox("チェックリスト機能を有効化", ref checklistEnabled))
-        {
-            _configuration.ChecklistFeatureEnabled = checklistEnabled;
-            _configuration.Save();
-        }
-
-        var discordEnabled = _configuration.ChecklistDiscordNotificationEnabled;
-        if (ImGui.Checkbox("チェックリストのDiscord通知を有効化", ref discordEnabled))
-        {
-            _configuration.ChecklistDiscordNotificationEnabled = discordEnabled;
-            _configuration.Save();
-        }
-
-        var weeklyResetDay = _configuration.ChecklistWeeklyResetDay;
-        if (ImGui.BeginCombo("週次リセット曜日", weeklyResetDay.ToString()))
-        {
-            foreach (DayOfWeek day in Enum.GetValues(typeof(DayOfWeek)))
-            {
-                var selected = day == weeklyResetDay;
-                if (ImGui.Selectable(day.ToString(), selected))
-                {
-                    _configuration.ChecklistWeeklyResetDay = day;
-                    _configuration.Save();
-                }
-            }
-            ImGui.EndCombo();
-        }
-
-        ImGui.Spacing();
-        ImGui.TextDisabled("チェックリストタブで各項目の時刻・通知先を個別設定できます。");
-
     }
 
     private static string GetTargetModeLabel(DesynthTargetMode mode)

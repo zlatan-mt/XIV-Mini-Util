@@ -1,14 +1,16 @@
 // Path: projects/XIV-Mini-Util/Windows/Components/SettingsTab.cs
 // Description: 設定タブのUIと設定入出力を担当する
 // Reason: MainWindowから設定UIを分離するため
-using Dalamud.Bindings.ImGui;
 using System.Numerics;
 using ImGui = Dalamud.Bindings.ImGui.ImGui;
-using ImGuiInputTextFlags = Dalamud.Bindings.ImGui.ImGuiInputTextFlags;
+using ImGuiKey = Dalamud.Bindings.ImGui.ImGuiKey;
 using ImGuiTableColumnFlags = Dalamud.Bindings.ImGui.ImGuiTableColumnFlags;
 using ImGuiTableFlags = Dalamud.Bindings.ImGui.ImGuiTableFlags;
 using ImGuiWindowFlags = Dalamud.Bindings.ImGui.ImGuiWindowFlags;
 using XivMiniUtil.Services.CharaSelect;
+using XivMiniUtil.Services.Common;
+using XivMiniUtil.Services.Desynth;
+using XivMiniUtil.Services.Materia;
 using XivMiniUtil.Services.Notification;
 using XivMiniUtil.Services.Shop;
 using XivMiniUtil.Services.TitleBackground;
@@ -18,12 +20,16 @@ namespace XivMiniUtil.Windows.Components;
 public sealed partial class SettingsTab : ITabComponent
 {
     private readonly Configuration _configuration;
+    private readonly DevDiagnosticsService _devDiagnostics;
+    private readonly string _configDirectory;
     private readonly ShopDataCache _shopDataCache;
     private readonly DiscordService _discordService;
     private readonly DutyReadyNotificationService _dutyReadyNotificationService;
     private readonly CharaSelectService _charaSelectService;
     private readonly TitleScreenBackgroundService _titleScreenBackgroundService;
-    private readonly bool _desynthFeatureEnabled;
+    private readonly MateriaExtractService _materiaExtractService;
+    private readonly MateriaRetrievalService _materiaRetrievalService;
+    private readonly DesynthService _desynthService;
 
     private int _settingsCategoryIndex;
     private string _shopAreaFilter = string.Empty;
@@ -35,26 +41,36 @@ public sealed partial class SettingsTab : ITabComponent
     private bool _showImportConfirm;
     private Configuration? _pendingImportConfig;
     private string? _configIoMessage;
+    private string? _devDiagnosticsMessage;
+    private Task<string>? _devDiagnosticsWrite;
     private Vector4 _configIoMessageColor = new(0.9f, 0.9f, 0.9f, 1f);
 
     // Submarine Settings State
 
     public SettingsTab(
         Configuration configuration,
+        DevDiagnosticsService devDiagnostics,
+        string configDirectory,
         ShopDataCache shopDataCache,
         DiscordService discordService,
         DutyReadyNotificationService dutyReadyNotificationService,
         CharaSelectService charaSelectService,
         TitleScreenBackgroundService titleScreenBackgroundService,
-        bool desynthFeatureEnabled)
+        MateriaExtractService materiaExtractService,
+        MateriaRetrievalService materiaRetrievalService,
+        DesynthService desynthService)
     {
         _configuration = configuration;
+        _devDiagnostics = devDiagnostics;
+        _configDirectory = configDirectory;
         _shopDataCache = shopDataCache;
         _discordService = discordService;
         _dutyReadyNotificationService = dutyReadyNotificationService;
         _charaSelectService = charaSelectService;
         _titleScreenBackgroundService = titleScreenBackgroundService;
-        _desynthFeatureEnabled = desynthFeatureEnabled;
+        _materiaExtractService = materiaExtractService;
+        _materiaRetrievalService = materiaRetrievalService;
+        _desynthService = desynthService;
     }
 
     public void Draw()
@@ -84,9 +100,8 @@ public sealed partial class SettingsTab : ITabComponent
     {
         var categories = new[]
         {
-            _desynthFeatureEnabled ? "分解" : "分解（無効中）",
+            "マテリア・分解",
             "ショップ検索",
-            "チェックリスト",
             "シャキ通知",
             "ログイン背景",
             "キャラ選択",
@@ -121,22 +136,20 @@ public sealed partial class SettingsTab : ITabComponent
                 DrawShopSearchSettings();
                 break;
             case 2:
-                DrawChecklistSettings();
-                break;
-            case 3:
                 DrawDutyReadySettings();
                 break;
-            case 4:
+            case 3:
                 DrawTitleBackgroundSettings();
                 break;
-            case 5:
+            case 4:
                 DrawCharaSelectEmoteSettings();
                 break;
-            case 6:
+            case 5:
                 DrawSubmarineSettings();
                 break;
-            case 7:
+            case 6:
                 DrawConfigIoSection();
+                DrawDevDiagnosticsSection();
                 break;
             default:
                 DrawDesynthSettings();
@@ -150,6 +163,7 @@ public sealed partial class SettingsTab : ITabComponent
     {
         ImGui.Text("設定のバックアップ");
         ImGui.Separator();
+        ImGui.TextUnformatted("※Discord Webhook URL を含むため、他人へ共有しないでください");
 
         if (ImGui.Button("エクスポート (クリップボード)"))
         {
@@ -164,7 +178,12 @@ public sealed partial class SettingsTab : ITabComponent
             _importBase64 = ImGui.GetClipboardText() ?? string.Empty;
         }
 
-        ImGui.InputTextMultiline("##ImportBase64", ref _importBase64, 4096, new Vector2(-1, 80));
+        var io = ImGui.GetIO();
+        var pastePressed = io.KeyCtrl && ImGui.IsKeyPressed(ImGuiKey.V)
+            || io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Insert);
+        var pasteText = pastePressed ? ImGui.GetClipboardText() : null;
+        ImGui.InputTextMultiline("##ImportBase64", ref _importBase64,
+            GetBackupInputCapacity(_importBase64, pasteText), new Vector2(-1, 80));
 
         if (ImGui.Button("インポート"))
         {
@@ -184,6 +203,86 @@ public sealed partial class SettingsTab : ITabComponent
         if (!string.IsNullOrWhiteSpace(_configIoMessage))
         {
             ImGui.TextColored(_configIoMessageColor, _configIoMessage);
+        }
+    }
+
+    internal static int GetBackupInputCapacity(string text, string? pasteText = null) =>
+        Math.Max(65_536, System.Text.Encoding.UTF8.GetByteCount(text)
+            + System.Text.Encoding.UTF8.GetByteCount(pasteText ?? string.Empty) + 1);
+
+    private void DrawDevDiagnosticsSection()
+    {
+        ImGui.Spacing();
+        ImGui.Separator();
+
+        var enabled = _devDiagnostics.IsEnabled;
+        if (ImGui.Checkbox("Devモード（診断ログを記録）", ref enabled))
+        {
+            _configuration.DevModeEnabled = enabled;
+            _configuration.Save();
+            if (enabled)
+            {
+                _devDiagnostics.Record("Settings", "Devモードを有効にしました。");
+            }
+            else
+            {
+                _devDiagnostics.Clear();
+            }
+
+            _devDiagnosticsMessage = null;
+        }
+
+        if (!enabled)
+        {
+            return;
+        }
+
+        if (_devDiagnosticsWrite is { IsCompletedSuccessfully: true } finished)
+        {
+            _devDiagnosticsMessage = finished.Result;
+            _devDiagnosticsWrite = null;
+        }
+
+        ImGui.TextUnformatted($"記録件数: {_devDiagnostics.EventCount} 件");
+        ImGui.BeginDisabled(_devDiagnosticsWrite != null);
+        if (ImGui.Button("診断ログを保存＆コピー"))
+        {
+            try
+            {
+                var snapshot = _devDiagnostics.BuildSnapshotText(MainWindow.BuildInfo,
+                    _titleScreenBackgroundService.GetDevState().Concat(_charaSelectService.GetDevState()));
+                ImGui.SetClipboardText(snapshot);
+                _devDiagnosticsMessage = "コピーしました。ファイルに保存中です。";
+                _devDiagnosticsWrite = Task.Run(() =>
+                {
+                    try
+                    {
+                        _devDiagnostics.SaveSnapshot(_configDirectory, snapshot);
+                        return "dev-diagnostics-latest.txt に保存し、コピーしました。";
+                    }
+                    catch (Exception)
+                    {
+                        return "コピーしました。診断ログのファイル保存に失敗しました。";
+                    }
+                });
+            }
+            catch (Exception)
+            {
+                _devDiagnosticsMessage = "診断ログの保存またはコピーに失敗しました。";
+            }
+        }
+
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (ImGui.Button("クリア"))
+        {
+            _devDiagnostics.Clear();
+            _devDiagnosticsMessage = "記録をクリアしました。";
+        }
+
+        if (_devDiagnosticsMessage is { } message)
+        {
+            ImGui.TextUnformatted(message);
         }
     }
 
@@ -207,6 +306,9 @@ public sealed partial class SettingsTab : ITabComponent
                 if (_pendingImportConfig != null)
                 {
                     _configuration.ApplyFrom(_pendingImportConfig);
+                    _materiaExtractService.SyncFromConfiguration();
+                    _materiaRetrievalService.SyncFromConfiguration();
+                    _desynthService.SyncFromConfiguration();
                     _configuration.Save();
                     _charaSelectService.SyncFromConfiguration();
                     _titleScreenBackgroundService.ReloadNativeIntegration();

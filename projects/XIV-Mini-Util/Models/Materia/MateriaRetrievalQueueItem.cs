@@ -144,41 +144,38 @@ public sealed class MateriaRetrievalItemIdentity
     public bool IsMateriaReductionFrom(MateriaRetrievalItemIdentity previous)
     {
         ArgumentNullException.ThrowIfNull(previous);
-        if (!MatchesStableState(previous) || MateriaCount >= previous.MateriaCount)
+        if (!MatchesStableState(previous) || MateriaCount != previous.MateriaCount - 1
+            || MateriaIds.Count != previous.MateriaIds.Count
+            || MateriaGrades.Count != MateriaIds.Count || previous.MateriaGrades.Count != MateriaIds.Count)
         {
             return false;
         }
 
-        var remaining = new Dictionary<(ushort Id, byte Grade), int>();
-        for (var index = 0; index < previous.MateriaIds.Count; index++)
+        for (var removed = 0; removed < MateriaIds.Count; removed++)
         {
-            var id = previous.MateriaIds[index];
-            if (id == 0)
+            if (previous.MateriaIds[removed] != 0
+                && (MatchesAfterRemoval(previous, removed, compact: false)
+                    || MatchesAfterRemoval(previous, removed, compact: true)))
             {
-                continue;
+                return true;
             }
-
-            var grade = index < previous.MateriaGrades.Count ? previous.MateriaGrades[index] : (byte)0;
-            var key = (id, grade);
-            remaining[key] = remaining.GetValueOrDefault(key) + 1;
         }
 
-        for (var index = 0; index < MateriaIds.Count; index++)
-        {
-            var id = MateriaIds[index];
-            if (id == 0)
-            {
-                continue;
-            }
+        return false;
+    }
 
-            var grade = index < MateriaGrades.Count ? MateriaGrades[index] : (byte)0;
-            var key = (id, grade);
-            if (!remaining.TryGetValue(key, out var count) || count == 0)
+    private bool MatchesAfterRemoval(MateriaRetrievalItemIdentity previous, int removed, bool compact)
+    {
+        for (var slot = 0; slot < MateriaIds.Count; slot++)
+        {
+            var source = compact && slot >= removed ? slot + 1 : slot;
+            var empty = source == removed || source == previous.MateriaIds.Count;
+            var expectedId = empty ? 0 : previous.MateriaIds[source];
+            var expectedGrade = empty ? 0 : previous.MateriaGrades[source];
+            if (MateriaIds[slot] != expectedId || (expectedId != 0 && MateriaGrades[slot] != expectedGrade))
             {
                 return false;
             }
-
-            remaining[key] = count - 1;
         }
 
         return true;
@@ -393,6 +390,7 @@ public sealed class MateriaRetrievalQueueItem
 
         LastObservedIdentity = itemIdentity;
         LastMateriaCount = materiaCount;
+        Attempts = 0;
     }
 
     public bool MatchesCurrentIdentity(MateriaRetrievalItemIdentity? itemIdentity)
@@ -467,15 +465,17 @@ public sealed class MateriaRetrievalQueue
 
     public MateriaRetrievalQueueItem? CurrentItem { get; private set; }
 
-    public int PendingCount => _items.Count(item => item.State == MateriaRetrievalItemState.Queued);
+    private MateriaRetrievalQueueSnapshot? _snapshot;
+
+    public int PendingCount { get; private set; }
 
     public int RemainingCount => PendingCount + (CurrentItem == null ? 0 : 1);
 
-    public int SuccessCount => _items.Count(item => item.State == MateriaRetrievalItemState.Succeeded);
+    public int SuccessCount { get; private set; }
 
-    public int FailureCount => _items.Count(item => item.State == MateriaRetrievalItemState.Failed);
+    public int FailureCount { get; private set; }
 
-    public int SkippedCount => _items.Count(item => item.State == MateriaRetrievalItemState.Aborted);
+    public int SkippedCount { get; private set; }
 
     public bool HasItems => _items.Count > 0;
 
@@ -486,17 +486,21 @@ public sealed class MateriaRetrievalQueue
             throw new ArgumentOutOfRangeException(nameof(maxWaitingItems));
         }
 
-        var waitingNames = _items
+        return maxWaitingItems == 5 ? _snapshot ??= BuildSnapshot(5) : BuildSnapshot(maxWaitingItems);
+    }
+
+    private MateriaRetrievalQueueSnapshot BuildSnapshot(int maxWaitingItems)
+    {
+        var visibleWaitingNames = _items
             .Where(item => item.State == MateriaRetrievalItemState.Queued)
+            .Take(maxWaitingItems)
             .Select(item => item.DisplayName)
             .ToArray();
-        var visibleWaitingNames = waitingNames.Take(maxWaitingItems).ToArray();
-        var failureReasonLines = _items
+        var visibleFailureReasonLines = _items
             .Where(item => item.State is MateriaRetrievalItemState.Failed or MateriaRetrievalItemState.Aborted)
-            .Where(item => !string.IsNullOrWhiteSpace(item.FailureReason))
+            .Take(maxWaitingItems)
             .Select(item => $"{item.DisplayName}: {item.FailureReason}")
             .ToArray();
-        var visibleFailureReasonLines = failureReasonLines.Take(maxWaitingItems).ToArray();
 
         return new MateriaRetrievalQueueSnapshot(
             RemainingCount,
@@ -508,9 +512,9 @@ public sealed class MateriaRetrievalQueue
             CurrentItem?.DisplayName ?? "なし",
             visibleWaitingNames.FirstOrDefault() ?? "なし",
             visibleWaitingNames,
-            Math.Max(0, waitingNames.Length - visibleWaitingNames.Length),
+            PendingCount - visibleWaitingNames.Length,
             visibleFailureReasonLines,
-            Math.Max(0, failureReasonLines.Length - visibleFailureReasonLines.Length));
+            FailureCount + SkippedCount - visibleFailureReasonLines.Length);
     }
 
     public bool ContainsIdentity(InventoryType inventoryType, int slot, uint itemId)
@@ -527,6 +531,8 @@ public sealed class MateriaRetrievalQueue
         }
 
         _items.Add(item);
+        PendingCount++;
+        _snapshot = null;
         return true;
     }
 
@@ -545,6 +551,8 @@ public sealed class MateriaRetrievalQueue
 
         next.MarkProcessing();
         CurrentItem = next;
+        PendingCount--;
+        _snapshot = null;
         return true;
     }
 
@@ -568,8 +576,7 @@ public sealed class MateriaRetrievalQueue
         CurrentItem.RecordObservedCount(materiaCount);
         if (materiaCount == 0)
         {
-            CurrentItem.MarkSucceeded();
-            CurrentItem = null;
+            MarkCurrentSucceeded();
             return MateriaRetrievalObservation.Completed;
         }
 
@@ -578,7 +585,8 @@ public sealed class MateriaRetrievalQueue
 
     public MateriaRetrievalObservation ObserveCurrentState(
         MateriaRetrievalItemIdentity? itemIdentity,
-        int materiaCount)
+        int materiaCount,
+        bool confirmationSubmitted)
     {
         if (CurrentItem == null
             || itemIdentity == null
@@ -601,7 +609,7 @@ public sealed class MateriaRetrievalQueue
                 : MateriaRetrievalObservation.Invalid;
         }
 
-        if (!itemIdentity.IsMateriaReductionFrom(CurrentItem.LastObservedIdentity!))
+        if (!confirmationSubmitted || !itemIdentity.IsMateriaReductionFrom(CurrentItem.LastObservedIdentity!))
         {
             return MateriaRetrievalObservation.Invalid;
         }
@@ -609,8 +617,7 @@ public sealed class MateriaRetrievalQueue
         CurrentItem.RecordObservedIdentity(itemIdentity, materiaCount);
         if (materiaCount == 0)
         {
-            CurrentItem.MarkSucceeded();
-            CurrentItem = null;
+            MarkCurrentSucceeded();
             return MateriaRetrievalObservation.Completed;
         }
 
@@ -626,6 +633,8 @@ public sealed class MateriaRetrievalQueue
 
         CurrentItem.MarkSucceeded();
         CurrentItem = null;
+        SuccessCount++;
+        _snapshot = null;
     }
 
     public void MarkCurrentFailed(string reason)
@@ -637,12 +646,16 @@ public sealed class MateriaRetrievalQueue
 
         CurrentItem.MarkFailed(reason);
         CurrentItem = null;
+        FailureCount++;
+        _snapshot = null;
     }
 
     public void MarkAllFailed(string reason)
     {
-        CurrentItem?.MarkFailed(reason);
-        CurrentItem = null;
+        MarkCurrentFailed(reason);
+        FailureCount += PendingCount;
+        PendingCount = 0;
+        _snapshot = null;
         foreach (var item in _items.Where(item => item.State == MateriaRetrievalItemState.Queued))
         {
             item.MarkFailed(reason);
@@ -651,8 +664,11 @@ public sealed class MateriaRetrievalQueue
 
     public void MarkAllAborted(string reason)
     {
+        SkippedCount += RemainingCount;
         CurrentItem?.MarkAborted(reason);
         CurrentItem = null;
+        PendingCount = 0;
+        _snapshot = null;
         foreach (var item in _items.Where(item => item.State == MateriaRetrievalItemState.Queued))
         {
             item.MarkAborted(reason);
@@ -663,6 +679,8 @@ public sealed class MateriaRetrievalQueue
     {
         _items.Clear();
         CurrentItem = null;
+        PendingCount = SuccessCount = FailureCount = SkippedCount = 0;
+        _snapshot = null;
     }
 }
 

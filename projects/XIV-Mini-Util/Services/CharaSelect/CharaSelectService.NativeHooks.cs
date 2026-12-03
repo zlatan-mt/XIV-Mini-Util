@@ -3,13 +3,11 @@
 // Reason: unsafe hook lifecycle を本体状態管理から分離するため
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
-using FFXIVClientStructs.FFXIV.Application.Network.WorkDefinitions;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
-using Lumina.Excel.Sheets;
 
 namespace XivMiniUtil.Services.CharaSelect;
 
@@ -17,302 +15,205 @@ public sealed unsafe partial class CharaSelectService
 {
     private void InitializeHooks()
     {
+        InitializeHook(ref _updateCharaSelectDisplayHook, () =>
+            _gameInteropProvider.HookFromAddress<AgentLobby.Delegates.UpdateCharaSelectDisplay>(
+                AgentLobby.MemberFunctionPointers.UpdateCharaSelectDisplay, UpdateCharaSelectDisplayDetour),
+            nameof(UpdateCharaSelectDisplayDetour));
+        InitializeHook(ref _executeEmoteHook, () =>
+            _gameInteropProvider.HookFromAddress<EmoteManager.Delegates.ExecuteEmote>(
+                EmoteManager.MemberFunctionPointers.ExecuteEmote, ExecuteEmoteDetour),
+            nameof(ExecuteEmoteDetour));
+        InitializeHook(ref _openLoginWaitDialogHook, () =>
+            _gameInteropProvider.HookFromAddress<AgentLobby.Delegates.OpenLoginWaitDialog>(
+                AgentLobby.MemberFunctionPointers.OpenLoginWaitDialog, OpenLoginWaitDialogDetour),
+            nameof(OpenLoginWaitDialogDetour));
+        SyncHookState();
+    }
+
+    private void InitializeHook<T>(ref Hook<T>? hook, Func<Hook<T>> createHook, string name) where T : Delegate
+    {
         try
         {
-            _updateCharaSelectDisplayHook = _gameInteropProvider.HookFromAddress<AgentLobby.Delegates.UpdateCharaSelectDisplay>(
-                AgentLobby.MemberFunctionPointers.UpdateCharaSelectDisplay,
-                UpdateCharaSelectDisplayDetour);
-            _executeEmoteHook = _gameInteropProvider.HookFromAddress<EmoteManager.Delegates.ExecuteEmote>(
-                EmoteManager.MemberFunctionPointers.ExecuteEmote,
-                ExecuteEmoteDetour);
-            _openLoginWaitDialogHook = _gameInteropProvider.HookFromAddress<AgentLobby.Delegates.OpenLoginWaitDialog>(
-                AgentLobby.MemberFunctionPointers.OpenLoginWaitDialog,
-                OpenLoginWaitDialogDetour);
-            _updateLoginPositionHook = _gameInteropProvider.HookFromAddress<AgentLobby.Delegates.UpdateLoginPosition>(
-                AgentLobby.MemberFunctionPointers.UpdateLoginPosition,
-                UpdateLoginPositionDetour);
-
-            _updateCharaSelectDisplayHook.Enable();
-            _executeEmoteHook.Enable();
-            _updateLoginPositionHook.Enable();
-
-            if (_configuration.CharaSelectPreloadTerritoryEnabled)
-            {
-                _openLoginWaitDialogHook.Enable();
-            }
+            hook = createHook();
         }
         catch (Exception ex)
         {
-            _log.Error(ex, "Failed to initialize CharaSelect hooks.");
-            DisposeHook(_updateLoginPositionHook);
-            DisposeHook(_openLoginWaitDialogHook);
-            DisposeHook(_executeEmoteHook);
-            DisposeHook(_updateCharaSelectDisplayHook);
-            _updateLoginPositionHook = null;
-            _openLoginWaitDialogHook = null;
-            _executeEmoteHook = null;
-            _updateCharaSelectDisplayHook = null;
-            _configuration.CharaSelectEmoteEnabled = false;
-            _configuration.CharaSelectPreloadTerritoryEnabled = false;
-            _configuration.Save();
+            _log.Error(ex, "Failed to initialize CharaSelect hook {Hook}.", name);
+            RecordDevEvent($"hook-initialization-error {name}");
         }
+    }
+
+    internal static bool NeedsDisplayHook(bool disposed, bool emotes, bool territoryResolver, bool listeners)
+        => !disposed && (emotes || territoryResolver || listeners);
+
+    private bool NeedsDisplayHook()
+        => NeedsDisplayHook(_disposed, _configuration.CharaSelectEmoteEnabled,
+            _titleBackgroundTerritory != null, _selectedCharacterChanged != null);
+
+    private void SyncHookState()
+    {
+        SyncHook(_updateCharaSelectDisplayHook, NeedsDisplayHook());
+        SyncHook(_executeEmoteHook, !_disposed && _isRecordingEmote);
+    }
+
+    private bool SyncHook<T>(Hook<T>? hook, bool enabled) where T : Delegate
+    {
+        try
+        {
+            SetHookEnabled(hook, enabled);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ReportHookError(ex, $"Failed to toggle CharaSelect hook {typeof(T).Name}.", $"hook-toggle-error {typeof(T).Name}");
+            return false;
+        }
+    }
+
+    private static void SetHookEnabled<T>(Hook<T>? hook, bool enabled) where T : Delegate
+    {
+        if (hook == null || hook.IsDisposed || hook.IsEnabled == enabled)
+            return;
+        if (enabled)
+            hook.Enable();
+        else
+            hook.Disable();
     }
 
     private bool UpdateCharaSelectDisplayDetour(AgentLobby* agent, sbyte index, bool a2)
     {
-        var result = false;
-        // TitleEdit と同じく Original 前後の pointer 変化だけをこの bounded detour 内で比較する。
-        // pointer 自体は runtime state へ保存しない。
-        var actorBeforeOriginal = CharaSelectCharacterList.GetCurrentCharacter();
-        var originalClientSelectData = default(ClientSelectData);
-        var patchedDisplayData = false;
-        var patchedWorldIndex = (short)0;
-        var patchedNormalizedIndex = -1;
-        var patchedContentId = 0UL;
+        var hook = _updateCharaSelectDisplayHook;
+        if (hook == null)
+            return false;
 
+        var observeSelection = false;
+        Character* actorBeforeOriginal = null;
+        (short World, int Index, ulong ContentId, ushort Territory, ushort PatchedTerritory)? patchedEntry = null;
         try
         {
-            MarkCompositionRouteUpdateDisplayDetourCalled();
-            patchedDisplayData = TryPatchOverrideDisplayData(
-                agent,
-                index,
-                out patchedWorldIndex,
-                out patchedNormalizedIndex,
-                out patchedContentId,
-                out originalClientSelectData);
-            result = _updateCharaSelectDisplayHook?.Original(agent, index, a2) ?? false;
+            observeSelection = NeedsDisplayHook() && !_clientState.IsLoggedIn && agent != null && !agent->IsLoggedIn;
+            if (observeSelection)
+            {
+                if (_selectedCharacterChanged != null)
+                    actorBeforeOriginal = CharaSelectCharacterList.GetCurrentCharacter();
+                patchedEntry = PatchDisplayTerritory(agent, index);
+            }
+        }
+        catch (Exception ex)
+        {
+            ReportHookError(ex, "Failed to observe CharaSelect display before the game update.", "display-territory-error");
+        }
+
+        bool result;
+        try
+        {
+            result = hook.OriginalDisposeSafe(agent, index, a2);
+        }
+        catch (Exception ex)
+        {
+            ReportHookError(ex, "Failed to call the CharaSelect display original.");
+            return false;
         }
         finally
         {
-            if (patchedDisplayData)
+            try
             {
-                RestorePatchedOverrideDisplayData(
-                    agent,
-                    patchedWorldIndex,
-                    patchedNormalizedIndex,
-                    patchedContentId,
-                    originalClientSelectData);
+                if (patchedEntry is { } previous && !_clientState.IsLoggedIn)
+                {
+                    var currentAgent = AgentLobby.Instance();
+                    if (currentAgent != null && currentAgent == agent && !currentAgent->IsLoggedIn
+                        && currentAgent->WorldIndex == previous.World)
+                    {
+                        var entry = currentAgent->LobbyData.GetCharacterEntryByIndex(0, previous.World, previous.Index);
+                        if (entry != null && CanRestoreTerritory(previous.ContentId, entry->ContentId,
+                                previous.PatchedTerritory, entry->ClientSelectData.TerritoryType))
+                            entry->ClientSelectData.TerritoryType = previous.Territory;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ReportHookError(ex, "Failed to restore the CharaSelect display territory.", "display-territory-restore-error");
             }
         }
 
         try
         {
-            UpdateCurrentEntry(agent, index);
+            if (!_disposed && observeSelection)
+            {
+                var currentAgent = _clientState.IsLoggedIn ? null : AgentLobby.Instance();
+                if (currentAgent == null || currentAgent != agent || currentAgent->IsLoggedIn || NormalizeDisplayIndex(index) < 0)
+                    ClearCharaSelectPointers();
+                else
+                {
+                    if (_configuration.CharaSelectEmoteEnabled)
+                        UpdateCurrentEntry(currentAgent, index);
+                    if (_selectedCharacterChanged != null)
+                    {
+                        var actorAfterOriginal = CharaSelectCharacterList.GetCurrentCharacter();
+                        NotifySelectedCharacterObserved(
+                            actorRecreated: actorAfterOriginal != null && actorBeforeOriginal != actorAfterOriginal);
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
-            _log.Warning(ex, "Failed to update CharaSelect character state.");
+            ReportHookError(ex, "Failed to observe CharaSelect display after the game update.", "character-switch-error");
         }
-
-        // 既存 detour を selected-character-change イベントとして再利用する（新 hook を足さない）。
-        // Original 実行後・_currentEntry 更新後に評価する。
-        var actorAfterOriginal = CharaSelectCharacterList.GetCurrentCharacter();
-        NotifySelectedCharacterObserved(
-            index,
-            actorRecreated: actorAfterOriginal != null && actorBeforeOriginal != actorAfterOriginal);
 
         return result;
     }
 
-    private bool TryPatchOverrideDisplayData(
-        AgentLobby* agent,
-        sbyte index,
-        out short worldIndex,
-        out int normalizedIndex,
-        out ulong contentId,
-        out ClientSelectData originalClientSelectData)
+    internal static bool CanRestoreTerritory(ulong previousContentId, ulong contentId, ushort patched, ushort current)
+        => previousContentId == contentId && current == patched;
+
+    internal static int NormalizeDisplayIndex(sbyte index)
+        => CharaSelectSelectedCharacterIdentityLogic.NormalizeSelectedIndex(unchecked((byte)index));
+
+    private (short World, int Index, ulong ContentId, ushort Territory, ushort PatchedTerritory)? PatchDisplayTerritory(
+        AgentLobby* agent, sbyte index)
     {
-        worldIndex = 0;
-        normalizedIndex = -1;
-        contentId = 0;
-        originalClientSelectData = default;
-
-        var hasLegacyRoute = CharaSelectSceneCompositionPlanner.UsesClientSelectDataTerritoryPatch(_configuration);
-        var hasTitleBackgroundBridge = CharaSelectSceneCompositionPlanner.IsTitleBackgroundCharacterCompositionBridgeEnabled(_configuration);
-        if (agent == null
-            || _clientState.IsLoggedIn
-            || (!hasLegacyRoute && !hasTitleBackgroundBridge)
-            || !TryResolveBridgeTerritoryTypeId(hasTitleBackgroundBridge, out var territoryTypeId))
-        {
-            return false;
-        }
-
-        normalizedIndex = index >= 100 ? index - 100 : index;
-        if (normalizedIndex < 0)
-        {
-            return false;
-        }
-
-        worldIndex = agent->WorldIndex;
-        var entry = agent->LobbyData.GetCharacterEntryByIndex(0, worldIndex, normalizedIndex);
-        if (entry == null || entry->ContentId == 0)
-        {
-            CaptureStageProbe(
-                agent,
-                index,
-                normalizedIndex,
-                false,
-                entry == null ? 0 : entry->ContentId,
-                "entry-null",
-                patchAttempted: true);
-            return false;
-        }
-
+        var normalizedIndex = NormalizeDisplayIndex(index);
+        if (normalizedIndex < 0 || agent->IsLoggedIn || _clientState.IsLoggedIn)
+            return null;
+        var territoryTypeId = _titleBackgroundTerritory?.Invoke() ?? 0;
         if (territoryTypeId == 0)
-        {
-            return false;
-        }
+            return null;
 
-        var resolvedLevel = ResolveOverrideLevel(territoryTypeId, CharaSelectPrefetchOwner.OverrideDisplay);
-        var patchedZoneId = resolvedLevel.IsValid && resolvedLevel.RowId <= ushort.MaxValue
-            ? (ushort)resolvedLevel.RowId
-            : (ushort)0;
-        CaptureStageProbe(
-            agent,
-            index,
-            normalizedIndex,
-            characterPointerResolved: CharaSelectCharacterList.GetCurrentCharacter() != null,
-            contentId: entry->ContentId,
-            reason: "client-select-data-probe",
-            originalTerritoryType: entry->ClientSelectData.TerritoryType,
-            originalZoneId: entry->ClientSelectData.ZoneId,
-            patchedTerritoryType: territoryTypeId,
-            patchedZoneId: patchedZoneId,
-            patchAttempted: true);
-        MarkTitleBackgroundBridge(
-            invoked: hasTitleBackgroundBridge,
-            reason: "client-select-data-probe",
-            appliedStage: false,
-            appliedCharacter: CharaSelectCharacterList.GetCurrentCharacter() != null);
-        if (entry->ClientSelectData.TerritoryType == territoryTypeId
-            && (patchedZoneId == 0 || entry->ClientSelectData.ZoneId == patchedZoneId))
-        {
-            CaptureStageProbe(
-                agent,
-                index,
-                normalizedIndex,
-                characterPointerResolved: CharaSelectCharacterList.GetCurrentCharacter() != null,
-                contentId: entry->ContentId,
-                reason: "client-select-data-not-needed",
-                originalTerritoryType: entry->ClientSelectData.TerritoryType,
-                originalZoneId: entry->ClientSelectData.ZoneId,
-                patchedTerritoryType: territoryTypeId,
-                patchedZoneId: patchedZoneId,
-                patchAttempted: true,
-                patchApplied: false);
-            MarkTitleBackgroundBridge(
-                invoked: hasTitleBackgroundBridge,
-                reason: "client-select-data-not-needed",
-                appliedStage: true,
-                appliedCharacter: CharaSelectCharacterList.GetCurrentCharacter() != null);
-            return false;
-        }
-
-        originalClientSelectData = entry->ClientSelectData;
-        contentId = entry->ContentId;
-        entry->ClientSelectData.TerritoryType = territoryTypeId;
-        if (patchedZoneId != 0)
-        {
-            entry->ClientSelectData.ZoneId = patchedZoneId;
-        }
-
-        CaptureStageProbe(
-            agent,
-            index,
-            normalizedIndex,
-            characterPointerResolved: CharaSelectCharacterList.GetCurrentCharacter() != null,
-            contentId: entry->ContentId,
-            reason: "client-select-data-patched",
-            originalTerritoryType: originalClientSelectData.TerritoryType,
-            originalZoneId: originalClientSelectData.ZoneId,
-            patchedTerritoryType: entry->ClientSelectData.TerritoryType,
-            patchedZoneId: entry->ClientSelectData.ZoneId,
-            patchAttempted: true,
-            patchApplied: true);
-        MarkCompositionRouteClientSelectDataPatched(hasLegacyRoute, hasTitleBackgroundBridge);
-        MarkTitleBackgroundBridge(
-            invoked: hasTitleBackgroundBridge,
-            reason: CharaSelectSceneCompositionPlanner.TitleBackgroundCharacterVisibilityReason,
-            appliedStage: true,
-            appliedCharacter: CharaSelectCharacterList.GetCurrentCharacter() != null);
-        return true;
-    }
-
-    private bool TryResolveBridgeTerritoryTypeId(bool titleBackgroundBridge, out ushort territoryTypeId)
-    {
-        territoryTypeId = 0;
-        if (!titleBackgroundBridge)
-        {
-            if (!_configuration.CharaSelectOverrideTerritoryEnabled
-                || _configuration.CharaSelectOverrideTerritoryTypeId == 0)
-            {
-                return false;
-            }
-
-            territoryTypeId = NormalizeHousingTerritory(_configuration.CharaSelectOverrideTerritoryTypeId);
-            return territoryTypeId != 0;
-        }
-
-        var raw = _configuration.TitleBackgroundLayoutTerritoryTypeId != 0
-            ? _configuration.TitleBackgroundLayoutTerritoryTypeId
-            : _configuration.TitleBackgroundTerritoryTypeId;
-        if (raw == 0 || raw > ushort.MaxValue)
-        {
-            MarkTitleBackgroundBridge(
-                invoked: true,
-                reason: "title-background-territory-missing",
-                appliedStage: false,
-                appliedCharacter: _currentEntry != null && _currentEntry.Character != null);
-            return false;
-        }
-
-        territoryTypeId = NormalizeHousingTerritory((ushort)raw);
-        return territoryTypeId != 0;
-    }
-
-    private void RestorePatchedOverrideDisplayData(
-        AgentLobby* agent,
-        short worldIndex,
-        int normalizedIndex,
-        ulong contentId,
-        ClientSelectData originalClientSelectData)
-    {
-        if (agent == null || normalizedIndex < 0 || contentId == 0)
-        {
-            return;
-        }
-
+        var worldIndex = agent->WorldIndex;
         var entry = agent->LobbyData.GetCharacterEntryByIndex(0, worldIndex, normalizedIndex);
-        if (entry == null || entry->ContentId != contentId)
-        {
-            return;
-        }
+        if (entry == null || entry->ContentId == 0 || entry->ClientSelectData.TerritoryType == territoryTypeId)
+            return null;
 
-        entry->ClientSelectData = originalClientSelectData;
-        _lastStageProbe = _lastStageProbe with
-        {
-            ClientSelectDataRestoreApplied = true,
-            ClientSelectDataVerdict = _lastStageProbe.ClientSelectDataPatchApplied
-                ? "patch-applied"
-                : _lastStageProbe.ClientSelectDataVerdict,
-        };
+        var previous = (worldIndex, normalizedIndex, entry->ContentId, entry->ClientSelectData.TerritoryType, territoryTypeId);
+        entry->ClientSelectData.TerritoryType = territoryTypeId;
+        return previous;
     }
 
     private bool ExecuteEmoteDetour(EmoteManager* manager, ushort emoteId, EmoteController.PlayEmoteOption* playEmoteOption)
     {
-        var result = _executeEmoteHook?.Original(manager, emoteId, playEmoteOption) ?? false;
+        var hook = _executeEmoteHook;
+        if (hook == null)
+            return false;
 
+        var result = false;
         try
         {
-            if (result && _isRecordingEmote && _clientState.IsLoggedIn)
+            result = hook.OriginalDisposeSafe(manager, emoteId, playEmoteOption);
+            if (!_disposed && _isRecordingEmote)
             {
-                SaveLoggedInVoiceId();
-                SaveExecutedEmote(emoteId);
+                ValidateRecordingCharacter();
+                if (result && _isRecordingEmote)
+                {
+                    SaveLoggedInVoiceId();
+                    SaveExecutedEmote(emoteId);
+                }
             }
         }
         catch (Exception ex)
         {
-            _log.Warning(ex, "Failed to record CharaSelect emote.");
+            ReportHookError(ex, "Failed to observe CharaSelect emote execution.", "emote-record-error");
         }
 
         return result;
@@ -320,75 +221,20 @@ public sealed unsafe partial class CharaSelectService
 
     private void OpenLoginWaitDialogDetour(AgentLobby* agent, int position)
     {
-        var resolvedPosition = ResolveOverrideLoginPosition(position);
-        _openLoginWaitDialogHook?.Original(agent, resolvedPosition);
+        var hook = _openLoginWaitDialogHook;
+        if (hook == null)
+            return;
 
         try
         {
-            if (!_clientState.IsLoggedIn && agent != null && !agent->IsLoggedIn)
-                _loginWaitDialogObserver?.Invoke(agent->DialogAddonId);
+            hook.OriginalDisposeSafe(agent, position);
+            if (!_disposed && _loginWaitDialogObserver != null && !_clientState.IsLoggedIn
+                && agent != null && AgentLobby.Instance() == agent && !agent->IsLoggedIn)
+                _loginWaitDialogObserver(agent->DialogAddonId);
         }
         catch (Exception ex)
         {
-            _log.Warning(ex, "Failed to observe CharaSelect login wait dialog.");
-        }
-
-        try
-        {
-            if (_configuration.CharaSelectPreloadTerritoryEnabled)
-            {
-                PreloadLoginTerritory();
-            }
-        }
-        catch (Exception ex)
-        {
-            _log.Warning(ex, "Failed to preload CharaSelect login territory.");
-        }
-    }
-
-    private void UpdateLoginPositionDetour(AgentLobby* agent, int newPosition)
-    {
-        var resolvedPosition = ResolveOverrideLoginPosition(newPosition);
-        _updateLoginPositionHook?.Original(agent, resolvedPosition);
-    }
-
-    private int ResolveOverrideLoginPosition(int fallbackPosition)
-    {
-        _lastLoginPosition = fallbackPosition;
-        _lastOverrideLoginPosition = 0;
-
-        if (_clientState.IsLoggedIn
-            || !_configuration.CharaSelectOverrideTerritoryEnabled
-            || _configuration.CharaSelectOverrideTerritoryTypeId == 0)
-        {
-            return fallbackPosition;
-        }
-
-        try
-        {
-            var territoryTypeId = NormalizeHousingTerritory(_configuration.CharaSelectOverrideTerritoryTypeId);
-            var lobbySheet = _dataManager.GetExcelSheet<Lobby>();
-            var candidates = lobbySheet.Select(lobby => new CharaSelectLobbyCandidate(
-                lobby.RowId,
-                lobby.TYPE,
-                lobby.PARAM,
-                lobby.LINK));
-            var resolvedPosition = CharaSelectLobbyPositionResolver.ResolveByTerritory(
-                candidates,
-                territoryTypeId,
-                fallbackPosition);
-
-            if (resolvedPosition != fallbackPosition)
-            {
-                _lastOverrideLoginPosition = resolvedPosition;
-            }
-
-            return resolvedPosition;
-        }
-        catch (Exception ex)
-        {
-            _log.Warning(ex, "Failed to resolve CharaSelect override login position.");
-            return fallbackPosition;
+            ReportHookError(ex, "Failed to observe CharaSelect login wait dialog.");
         }
     }
 
@@ -399,57 +245,85 @@ public sealed unsafe partial class CharaSelectService
             return;
         }
 
+        ValidateRecordingCharacter();
         if (_clientState.IsLoggedIn)
         {
             ClearCharaSelectPointers();
-            TryUpdateLastDataCenterName();
+            if (_configuration.CharaSelectShowLastDataCenterNameEnabled)
+                TryUpdateLastDataCenterName();
             return;
         }
 
-        ProcessDelayedReplay();
-
-        _frameworkPollFrame = (_frameworkPollFrame + 1) % 10;
-        if (_frameworkPollFrame != 0)
-        {
+        if (!_configuration.CharaSelectEmoteEnabled && _selectedCharacterChanged == null)
             return;
-        }
 
         try
         {
             var agent = AgentLobby.Instance();
-            if (agent == null || agent->IsLoggedIn)
+            if (agent == null || agent->IsLoggedIn || NormalizeDisplayIndex(agent->DisplayedCharacterIndex) < 0)
             {
+                ClearCharaSelectPointers();
                 return;
             }
 
-            // SelectedCharacterIndex is API15 byte (0xFF = no selection, and
-            // 100+N may be used while changing worlds). Normalize the live
-            // value before feeding the existing entry observer; the detour is
-            // only a change trigger, never the resolver's source of truth.
-            var index = (int)agent->SelectedCharacterIndex;
-            var normalizedIndex = CharaSelectSelectedCharacterIdentityLogic.NormalizeSelectedIndex(index);
-            if (normalizedIndex >= 0)
-            {
-                UpdateCurrentEntry(agent, (sbyte)normalizedIndex, scheduleDelayedReplay: true);
-                NotifySelectedCharacterObserved((sbyte)normalizedIndex);
-            }
+            if (_delayedReplayFrames > 0)
+                ProcessDelayedReplay();
+
+            _frameworkPollFrame = (_frameworkPollFrame + 1) % 10;
+            if (_frameworkPollFrame != 0)
+                return;
+
+            if (_configuration.CharaSelectEmoteEnabled)
+                UpdateCurrentEntry(agent, agent->DisplayedCharacterIndex, scheduleDelayedReplay: true);
+            NotifySelectedCharacterObserved();
         }
         catch (Exception ex)
         {
             _log.Warning(ex, "Failed to poll CharaSelect character state.");
+            RecordDevEvent("character-poll-error");
         }
     }
 
-    private void DisposeHook<T>(Hook<T>? hook)
+    private void OnLogout(int type, int code)
+    {
+        if (_disposed)
+            return;
+        ClearCharaSelectPointers();
+        StopRecordingEmote();
+    }
+
+    private void ValidateRecordingCharacter()
+    {
+        if (_isRecordingEmote && (!_configuration.CharaSelectEmoteEnabled
+            || !_clientState.IsLoggedIn || _playerState.ContentId != _recordingContentId))
+            StopRecordingEmote();
+    }
+
+    private void ReportHookError(Exception exception, string message, string? diagnostic = null)
+    {
+        try
+        {
+            _log.Warning(exception, message);
+            if (diagnostic != null)
+                RecordDevEvent(diagnostic);
+        }
+        catch (Exception)
+        {
+            // Logging failures must not interrupt callbacks or hook cleanup.
+        }
+    }
+
+    private void DisposeHook<T>(ref Hook<T>? hook)
         where T : Delegate
     {
         try
         {
             hook?.Dispose();
+            hook = null;
         }
         catch (Exception ex)
         {
-            _log.Warning(ex, "Failed to dispose CharaSelect hook.");
+            ReportHookError(ex, "Failed to dispose CharaSelect hook.");
         }
     }
 }

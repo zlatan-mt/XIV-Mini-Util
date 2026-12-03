@@ -16,12 +16,13 @@ public sealed partial class SettingsTab
         ImGui.Separator();
 
         var cacheReady = _shopDataCache.IsInitialized;
-        if (!cacheReady)
+        var buildStatus = _shopDataCache.BuildStatus;
+        if (!cacheReady && buildStatus.State == ShopCacheBuildState.Idle)
         {
             ImGui.Text("ショップデータを準備中です。");
         }
 
-        DrawShopDataCacheStatus();
+        DrawShopDataCacheStatus(buildStatus);
 
         var echoEnabled = _configuration.ShopSearchEchoEnabled;
         if (ImGui.Checkbox("チャットに検索結果を表示", ref echoEnabled))
@@ -77,9 +78,8 @@ public sealed partial class SettingsTab
         }
     }
 
-    private void DrawShopDataCacheStatus()
+    private void DrawShopDataCacheStatus(ShopCacheBuildStatus status)
     {
-        var status = _shopDataCache.BuildStatus;
         if (status.State == ShopCacheBuildState.Running)
         {
             ImGui.Text($"構築中: {status.Phase}");

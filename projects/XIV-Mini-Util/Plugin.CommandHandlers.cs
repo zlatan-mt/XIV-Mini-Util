@@ -40,16 +40,13 @@ public sealed partial class Plugin
         var assemblyName = assembly.GetName();
         var assemblyFile = _pluginInterface.AssemblyLocation;
         var location = assemblyFile.FullName;
-        var displayTimeZone = GetDisplayTimeZone();
-        var writeTime = File.Exists(location)
-            ? TimeZoneInfo.ConvertTimeFromUtc(File.GetLastWriteTimeUtc(location), displayTimeZone)
-            : (DateTime?)null;
-        var loadTime = TimeZoneInfo.ConvertTimeFromUtc(_pluginInterface.LoadTimeUTC, displayTimeZone);
+        _pluginLog.Information("XIV Mini Util DLL: {AssemblyLocation}", location);
+        var writeTime = File.Exists(location) ? ToJst(File.GetLastWriteTimeUtc(location)) : (DateTimeOffset?)null;
+        var loadTime = ToJst(_pluginInterface.LoadTimeUTC);
 
         _chatGui.Print($"[XIV Mini Util] Assembly: {assemblyName.Name}");
         _chatGui.Print($"[XIV Mini Util] Version: {assemblyName.Version?.ToString(3) ?? "unknown"} / IsDev: {_pluginInterface.IsDev}");
         _chatGui.Print($"[XIV Mini Util] Loaded: {loadTime:yyyy-MM-dd HH:mm:ss} JST");
-        _chatGui.Print($"[XIV Mini Util] DLL: {location}");
 
         if (writeTime.HasValue)
         {
@@ -57,21 +54,8 @@ public sealed partial class Plugin
         }
     }
 
-    private static TimeZoneInfo GetDisplayTimeZone()
-    {
-        try
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById("Tokyo Standard Time");
-        }
-        catch (TimeZoneNotFoundException)
-        {
-            return TimeZoneInfo.Local;
-        }
-        catch (InvalidTimeZoneException)
-        {
-            return TimeZoneInfo.Local;
-        }
-    }
+    internal static DateTimeOffset ToJst(DateTime utc)
+        => new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc)).ToOffset(TimeSpan.FromHours(9));
 
     private void PrintHelp()
     {

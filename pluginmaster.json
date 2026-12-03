@@ -3,10 +3,10 @@
     "Author": "zlatan-mt",
     "Name": "XIV Mini Util",
     "Punchline": "キャラ選択の背景変更と日々の操作を支援します。",
-    "Description": "キャラ選択画面の背景変更、マテリア操作・分解、販売場所・価格検索、日課と潜水艦の管理を支援します。",
+    "Description": "キャラ選択画面の背景変更、マテリア操作・分解、販売場所・価格検索、潜水艦の管理を支援します。",
     "InternalName": "XivMiniUtil",
-    "AssemblyVersion": "0.4.4.0",
-    "TestingAssemblyVersion": "0.4.4.0",
+    "AssemblyVersion": "0.5.0.0",
+    "TestingAssemblyVersion": "0.5.0.0",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
     "TestingDalamudApiLevel": 15,
@@ -23,11 +23,11 @@
     "RepoUrl": "https://github.com/zlatan-mt/XIV-Mini-Util",
     "IconUrl": "https://raw.githubusercontent.com/zlatan-mt/XIV-Mini-Util/main/images/icon.png",
     "ImageUrls": [],
-    "DownloadLink": "https://github.com/zlatan-mt/XIV-Mini-Util/releases/download/v0.4.4/XivMiniUtil.zip",
-    "DownloadLinkInstall": "https://github.com/zlatan-mt/XIV-Mini-Util/releases/download/v0.4.4/XivMiniUtil.zip",
-    "DownloadLinkUpdate": "https://github.com/zlatan-mt/XIV-Mini-Util/releases/download/v0.4.4/XivMiniUtil.zip",
-    "DownloadLinkTesting": "https://github.com/zlatan-mt/XIV-Mini-Util/releases/download/v0.4.4/XivMiniUtil.zip",
-    "Changelog": "0.4.4: 背景変更中のログイン確認・混雑待ちで、背景が暗くなる表示を改善。キャラ選択画面の保存エモート再生対象の確認と、FRU背景での配置後のカメラ焦点を調整。",
-    "LastUpdate": 1790055801
+    "DownloadLink": "https://github.com/zlatan-mt/XIV-Mini-Util/releases/download/v0.5.0/XivMiniUtil.zip",
+    "DownloadLinkInstall": "https://github.com/zlatan-mt/XIV-Mini-Util/releases/download/v0.5.0/XivMiniUtil.zip",
+    "DownloadLinkUpdate": "https://github.com/zlatan-mt/XIV-Mini-Util/releases/download/v0.5.0/XivMiniUtil.zip",
+    "DownloadLinkTesting": "https://github.com/zlatan-mt/XIV-Mini-Util/releases/download/v0.5.0/XivMiniUtil.zip",
+    "Changelog": "0.5.0: キャラ選択画面で機能OFF時にも音声ロードが反復され爆音・無音化する不具合を根治。潜水艦データ保全、分解・マテリアの対象照合、OFF時負荷削減、検索・相場・通知の不具合修正と大規模スリム化を実施。",
+    "LastUpdate": 1796308236
   }
 ]

@@ -14,18 +14,10 @@ internal static class MapCoordinateConverter
         return roundToTenth ? MathF.Round(value, 1, MidpointRounding.AwayFromZero) : value;
     }
 
-    public static float ConvertFromShort(short rawPosition, short offset, ushort sizeFactor)
-    {
-        // エーテライトの座標はshort型で格納されている
-        return ConvertCore(rawPosition, offset, sizeFactor);
-    }
+    // MapMarker coordinates are already offset into the map texture.
+    internal static float ConvertFromMarker(short pixel, ushort sizeFactor) =>
+        1f + (pixel / 2048f) * (41f / (sizeFactor / 100f));
 
-    private static float ConvertCore(float rawPosition, float offset, ushort sizeFactor)
-    {
-        // FFXIV座標変換: c = 41.0 / (sizeFactor/100.0) * ((raw * sizeFactor / 100.0 + 1024.0) / 2048.0) + 1.0
-        var scale = sizeFactor / 100f;
-        var c = 41f / scale;
-        var adjusted = (rawPosition * scale + 1024f) / 2048f;
-        return c * adjusted + 1f;
-    }
+    private static float ConvertCore(float rawPosition, float offset, ushort sizeFactor) =>
+        1f + (rawPosition + offset) * 0.02f + 2048f / sizeFactor;
 }

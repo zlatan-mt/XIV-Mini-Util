@@ -36,13 +36,14 @@ internal sealed class NpcShopMappingBuilder
         _configuration = configuration;
     }
 
-    private bool IsVerboseLogging => _configuration.ShopDataVerboseLogging;
+    private bool IsVerboseLogging => _configuration.DevModeEnabled;
 
     public (Dictionary<uint, List<NpcShopInfo>> GilShops, Dictionary<uint, List<NpcShopInfo>> SpecialShops) Build(
         ExcelSheet<ENpcBase> npcBaseSheet,
         ExcelSheet<ENpcResident> npcResidentSheet,
         ExcelSheet<GilShop> gilShopSheet,
         ExcelSheet<SpecialShop> specialShopSheet,
+        ExcelSheet<TopicSelect> topicSelectSheet,
         ExcelSheet<Level> levelSheet,
         ExcelSheet<TerritoryType> territorySheet,
         ExcelSheet<Map> mapSheet,
@@ -56,7 +57,7 @@ internal sealed class NpcShopMappingBuilder
         var npcWithNameCount = 0;
 
         // Step 0: NPC ID -> 位置情報のマッピングを事前構築
-        var npcLocations = _npcLocationResolver.BuildNpcLocationMapping(levelSheet);
+        var npcLocations = _npcLocationResolver.BuildNpcLocationMapping(levelSheet, territorySheet, mapSheet, cancellationToken);
         LogVerbose($"NPC位置情報: {npcLocations.Count}件");
 
         // Step 1: GilShopの全RowIdを収集
@@ -74,7 +75,7 @@ internal sealed class NpcShopMappingBuilder
         LogVerbose($"GilShopシート: {gilShopIds.Count}件のショップを検出");
 
         // ショップIDの範囲をログ出力
-        if (gilShopIds.Count > 0)
+        if (IsVerboseLogging && gilShopIds.Count > 0)
         {
             var minId = gilShopIds.Min();
             var maxId = gilShopIds.Max();
@@ -93,7 +94,7 @@ internal sealed class NpcShopMappingBuilder
         }
         LogVerbose($"SpecialShopシート: {specialShopIds.Count}件のショップを検出");
 
-        if (specialShopIds.Count > 0)
+        if (IsVerboseLogging && specialShopIds.Count > 0)
         {
             var minId = specialShopIds.Min();
             var maxId = specialShopIds.Max();
@@ -123,45 +124,51 @@ internal sealed class NpcShopMappingBuilder
 
             // NPC名を取得
             var npcName = _npcNameResolver.GetNpcName(npcResidentSheet, npcBase.RowId);
-            if (string.IsNullOrEmpty(npcName))
-            {
-                continue;
-            }
-
-            npcWithNameCount++;
+            if (!string.IsNullOrEmpty(npcName))
+                npcWithNameCount++;
 
             // 位置情報を取得
-            npcLocations.TryGetValue(npcBase.RowId, out var locInfo);
+            npcLocations.TryGetValue(npcBase.RowId, out var locations);
 
             // ENpcData[]からショップ参照を探す
             var shopReferences = _enpcDataShopResolver.ResolveShopReferences(
                 npcBase,
+                topicSelectSheet,
                 gilShopIds,
                 specialShopIds,
                 gilShopNames);
 
             foreach (var shopRef in shopReferences)
             {
+                var result = shopRef.IsGilShop ? gilShopResult : specialShopResult;
+                if (locations == null)
+                {
+                    _npcShopInfoRegistry.TryAdd(result, npcBase.RowId, npcName, shopRef.ShopId, shopRef.ShopName, null);
+                }
+                else
+                {
+                    foreach (var location in locations)
+                        _npcShopInfoRegistry.TryAdd(result, npcBase.RowId, npcName, shopRef.ShopId, shopRef.ShopName, location);
+                }
+
                 if (shopRef.IsGilShop)
                 {
                     if (IsVerboseLogging && loggedShopNpc < 5)
                     {
-                        LogVerbose($"GilShopNPC発見: {npcName} -> Shop {shopRef.ShopId} ({shopRef.ShopName}) @ {locInfo?.AreaName ?? "不明"}");
+                        LogVerbose($"GilShopNPC発見: {npcName} -> Shop {shopRef.ShopId} ({shopRef.ShopName}) @ {locations?.FirstOrDefault()?.AreaName ?? "不明"}");
                         loggedShopNpc++;
                     }
 
-                    _npcShopInfoRegistry.TryAdd(gilShopResult, npcBase.RowId, npcName, shopRef.ShopId, shopRef.ShopName, locInfo);
                     gilShopRefCount++;
                 }
                 else
                 {
-                    _npcShopInfoRegistry.TryAdd(specialShopResult, npcBase.RowId, npcName, shopRef.ShopId, shopRef.ShopName, locInfo);
                     specialShopRefCount++;
                 }
             }
         }
 
-        _pluginLog.Information($"NPC走査完了: 走査={scannedNpcCount} / 名前あり={npcWithNameCount} / GilShop参照={gilShopRefCount}件 / SpecialShop参照={specialShopRefCount}件");
+        _pluginLog.Debug($"NPC走査完了: 走査={scannedNpcCount} / 名前あり={npcWithNameCount} / GilShop参照={gilShopRefCount}件 / SpecialShop参照={specialShopRefCount}件");
         return (gilShopResult, specialShopResult);
     }
 

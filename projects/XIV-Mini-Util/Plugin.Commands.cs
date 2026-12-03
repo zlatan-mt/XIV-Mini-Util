@@ -10,6 +10,7 @@ public sealed partial class Plugin
 {
     private const string CommandName = "/xivminiutil";
     private const string CommandAlias = "/xmu";
+    private readonly List<string> _registeredCommands = [];
 
     private readonly record struct CommandRegistration(
         string Name,
@@ -29,19 +30,19 @@ public sealed partial class Plugin
     {
         foreach (var registration in GetCommandRegistrations())
         {
-            _commandManager.AddHandler(registration.Name, new CommandInfo(registration.Handler)
+            if (_commandManager.AddHandler(registration.Name, new CommandInfo(registration.Handler)
             {
                 HelpMessage = registration.HelpMessage,
-            });
+            }))
+                _registeredCommands.Add(registration.Name);
         }
     }
 
     private void UnregisterCommands()
     {
-        foreach (var registration in GetCommandRegistrations())
-        {
-            _commandManager.RemoveHandler(registration.Name);
-        }
+        foreach (var name in _registeredCommands)
+            TryCleanup(() => _commandManager.RemoveHandler(name));
+        _registeredCommands.Clear();
     }
 
     private static string GetSubCommand(string args)

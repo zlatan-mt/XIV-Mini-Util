@@ -6,9 +6,6 @@ using Dalamud.Configuration;
 using Dalamud.Plugin;
 using System.Text;
 using System.Text.Json;
-using XivMiniUtil.Models.Checklist;
-using XivMiniUtil.Services.CharaSelect;
-using XivMiniUtil.Services.TitleBackground;
 
 namespace XivMiniUtil;
 
@@ -23,12 +20,14 @@ public sealed partial class Configuration : IPluginConfiguration
     private IDalamudPluginInterface? _pluginInterface;
 
     public void Initialize(IDalamudPluginInterface pluginInterface)
+        => Initialize(pluginInterface, recoveredTitleBackground: false);
+
+    internal void Initialize(IDalamudPluginInterface pluginInterface, bool recoveredTitleBackground)
     {
+        EnsureSupportedVersion();
         _pluginInterface = pluginInterface;
 
-        // JSONデシリアライズ後、リストが空の場合のみデフォルト値を設定
-        // (Newtonsoft.Jsonは既存リストに追加するため、初期化子での設定は避ける)
-        if (NormalizeAndMigrate())
+        if (NormalizeAndMigrate() || recoveredTitleBackground)
         {
             Save();
         }
@@ -37,7 +36,8 @@ public sealed partial class Configuration : IPluginConfiguration
     public void Save()
     {
         // 設定変更時は即時保存する
-        _pluginInterface?.SavePluginConfig(this);
+        if (Version <= CurrentVersion)
+            _pluginInterface?.SavePluginConfig(this);
     }
 
     public string ExportToBase64()
@@ -78,6 +78,12 @@ public sealed partial class Configuration : IPluginConfiguration
                 return false;
             }
 
+            if (envelope.Config.Version > CurrentVersion)
+            {
+                errorMessage = $"この設定は新しいバージョンのプラグインで作成されています。(取得: {envelope.Config.Version})";
+                return false;
+            }
+
             imported = envelope.Config;
             imported.NormalizeAndMigrate();
             return true;
@@ -101,10 +107,11 @@ public sealed partial class Configuration : IPluginConfiguration
 
     public void ApplyFrom(Configuration source)
     {
+        EnsureSupportedVersion();
+        source.EnsureSupportedVersion();
         // 外部入力の設定値はここで安全な範囲に収める
         Version = CurrentVersion;
         ApplyCoreFeatureSettingsFrom(source);
-        ApplyChecklistFrom(source);
         DutyReadySoundNotificationEnabled = source.DutyReadySoundNotificationEnabled;
         DutyReadySoundDurationSeconds = Math.Clamp(source.DutyReadySoundDurationSeconds, 3, 30);
         ApplyCharaSelectFrom(source);
@@ -112,18 +119,24 @@ public sealed partial class Configuration : IPluginConfiguration
         NormalizeAndMigrate();
     }
 
-    private bool NormalizeAndMigrate()
+    internal void EnsureSupportedVersion()
+    {
+        if (Version > CurrentVersion)
+            throw new NotSupportedException($"Configuration version {Version} requires a newer XIV Mini Util.");
+    }
+
+    internal bool NormalizeAndMigrate()
     {
         var changed = false;
 
-        if (Version != CurrentVersion)
+        EnsureSupportedVersion();
+        if (Version < CurrentVersion)
         {
             Version = CurrentVersion;
             changed = true;
         }
 
         changed |= NormalizeCoreFeatureSettings();
-        changed |= NormalizeChecklistSettings();
         changed |= NormalizeCharaSelectSettings();
         changed |= NormalizeTitleBackgroundSettings();
 
@@ -135,195 +148,6 @@ public sealed partial class Configuration : IPluginConfiguration
         var clamped = Math.Clamp(value, min, max);
         changed = clamped != value;
         return clamped;
-    }
-
-    private static float SanitizeCoordinate(float value)
-    {
-        return float.IsFinite(value) ? Math.Clamp(value, -100000f, 100000f) : 0f;
-    }
-
-    private static float SanitizeFovY(float value)
-    {
-        return TitleBackgroundPreset.ClampFovY(value);
-    }
-
-    private static CharaSelectScenePlacementMode NormalizeCharaSelectScenePlacementMode(CharaSelectScenePlacementMode mode)
-    {
-        return Enum.IsDefined(typeof(CharaSelectScenePlacementMode), mode)
-            ? mode
-            : CharaSelectScenePlacementMode.ObserveOnly;
-    }
-
-    private static CharaSelectStageStrategy NormalizeCharaSelectStageStrategy(CharaSelectStageStrategy strategy)
-    {
-        return Enum.IsDefined(typeof(CharaSelectStageStrategy), strategy)
-            ? strategy
-            : CharaSelectStageStrategy.ObserveOnly;
-    }
-
-    private static CharaSelectBrightnessRating NormalizeCharaSelectBrightnessRating(CharaSelectBrightnessRating brightness)
-    {
-        return Enum.IsDefined(typeof(CharaSelectBrightnessRating), brightness)
-            ? brightness
-            : CharaSelectBrightnessRating.Unknown;
-    }
-
-    private static CharaSelectSceneBinaryResult NormalizeCharaSelectSceneBinaryResult(CharaSelectSceneBinaryResult result)
-    {
-        return Enum.IsDefined(typeof(CharaSelectSceneBinaryResult), result)
-            ? result
-            : CharaSelectSceneBinaryResult.Unknown;
-    }
-
-    private static CharaSelectSceneBrightnessResult NormalizeCharaSelectSceneBrightnessResult(CharaSelectSceneBrightnessResult result)
-    {
-        return Enum.IsDefined(typeof(CharaSelectSceneBrightnessResult), result)
-            ? result
-            : CharaSelectSceneBrightnessResult.Unknown;
-    }
-
-    private static string NormalizeShortDiagnostic(string? value)
-    {
-        var normalized = (value ?? string.Empty).Trim();
-        if (string.IsNullOrWhiteSpace(normalized))
-        {
-            return "none";
-        }
-
-        return normalized.Length <= 120 ? normalized : normalized[..120];
-    }
-
-    private static string NormalizeTitleBackgroundTerritoryPath(string? path)
-    {
-        return TitleBackgroundPathHelper.NormalizeTerritoryPathInput(path);
-    }
-
-    private static TitleBackgroundRuntimeMode NormalizeTitleBackgroundRuntimeMode(TitleBackgroundRuntimeMode mode)
-    {
-        if (!Enum.IsDefined(typeof(TitleBackgroundRuntimeMode), mode))
-        {
-            return TitleBackgroundRuntimeMode.ResolveOnly;
-        }
-
-        return TitleBackgroundRuntimeModeHelper.IsRuntimeModeSelectable(mode)
-            ? mode
-            : TitleBackgroundRuntimeMode.CharaSelectOnly;
-    }
-
-    private static TitleBackgroundCharacterSelectBackgroundMode NormalizeTitleBackgroundCharacterSelectBackgroundMode(TitleBackgroundCharacterSelectBackgroundMode mode)
-    {
-        return Enum.IsDefined(typeof(TitleBackgroundCharacterSelectBackgroundMode), mode)
-            ? mode
-            : TitleBackgroundCharacterSelectBackgroundMode.SceneOverrideOnly;
-    }
-
-    private static TitleBackgroundCharacterSelectLightingMode NormalizeTitleBackgroundCharacterSelectLightingMode(TitleBackgroundCharacterSelectLightingMode mode)
-    {
-        return Enum.IsDefined(typeof(TitleBackgroundCharacterSelectLightingMode), mode)
-            ? mode
-            : TitleBackgroundCharacterSelectLightingMode.Default;
-    }
-
-    private static TitleBackgroundSettingsDisplayMode NormalizeTitleBackgroundSettingsDisplayMode(TitleBackgroundSettingsDisplayMode mode)
-    {
-        return mode == TitleBackgroundSettingsDisplayMode.DeveloperDiagnostics
-            ? TitleBackgroundSettingsDisplayMode.DeveloperDiagnostics
-            : TitleBackgroundSettingsDisplayMode.Simple;
-    }
-
-    private static TitleBackgroundQuickCheckLevel NormalizeTitleBackgroundQuickCheckLevel(TitleBackgroundQuickCheckLevel level)
-    {
-        return Enum.IsDefined(typeof(TitleBackgroundQuickCheckLevel), level)
-            ? level
-            : TitleBackgroundQuickCheckLevel.NotRun;
-    }
-
-    private static TitleBackgroundCharacterSelectExpectedBrightness NormalizeTitleBackgroundCharacterSelectExpectedBrightness(TitleBackgroundCharacterSelectExpectedBrightness brightness)
-    {
-        return Enum.IsDefined(typeof(TitleBackgroundCharacterSelectExpectedBrightness), brightness)
-            ? brightness
-            : TitleBackgroundCharacterSelectExpectedBrightness.Unknown;
-    }
-
-    private static TitleBackgroundResolverMode NormalizeTitleBackgroundResolverMode(TitleBackgroundResolverMode mode)
-    {
-        return Enum.IsDefined(typeof(TitleBackgroundResolverMode), mode)
-            ? mode
-            : TitleBackgroundResolverMode.AutoDiagnosticOnly;
-    }
-
-    private static TitleBackgroundCharaSelectCameraFramingMode NormalizeTitleBackgroundCameraFramingMode(TitleBackgroundCharaSelectCameraFramingMode mode)
-    {
-        return Enum.IsDefined(typeof(TitleBackgroundCharaSelectCameraFramingMode), mode)
-            ? mode
-            : TitleBackgroundCharaSelectCameraFramingMode.Default;
-    }
-
-    private static TitleBackgroundCharacterVisualStatus NormalizeTitleBackgroundCharacterVisualStatus(TitleBackgroundCharacterVisualStatus status)
-    {
-        return Enum.IsDefined(typeof(TitleBackgroundCharacterVisualStatus), status)
-            ? status
-            : TitleBackgroundCharacterVisualStatus.Unknown;
-    }
-
-    private static TitleBackgroundCharacterPlacementExperimentalApplyMode NormalizeTitleBackgroundCharacterPlacementExperimentalApplyMode(TitleBackgroundCharacterPlacementExperimentalApplyMode mode)
-    {
-        return Enum.IsDefined(typeof(TitleBackgroundCharacterPlacementExperimentalApplyMode), mode)
-            ? mode
-            : TitleBackgroundCharacterPlacementExperimentalApplyMode.None;
-    }
-
-    private static string NormalizeAssetPath(string? path)
-    {
-        return (path ?? string.Empty).Trim().Replace('\\', '/');
-    }
-
-    private static string NormalizeTitleBackgroundCharacterSelectOverrideCandidateId(string? id)
-    {
-        return TitleBackgroundCharacterSelectOverrideCandidateRegistry.NormalizeId(id);
-    }
-
-    private static string NormalizeTitleBackgroundManualCandidateDisplayName(string? displayName)
-    {
-        return (displayName ?? string.Empty).Trim();
-    }
-
-    private static string NormalizeSignature(string? signature)
-    {
-        return (signature ?? string.Empty).Trim();
-    }
-
-    private static bool NormalizeSignatureProperty(string signature, Action<string> setValue)
-    {
-        var normalized = NormalizeSignature(signature);
-        if (signature == normalized)
-        {
-            return false;
-        }
-
-        setValue(normalized);
-        return true;
-    }
-
-    // 既定値=既知signatureという設計意図（TitleBackgroundKnownSignatures.*）を保つため、
-    // trim後に空となる値は「未設定」ではなく既知既定値へ補完する。旧バージョン由来の空文字列が
-    // 保存されていると通常経路（ReloadNativeIntegration, useKnownSignaturesForMissing=false）で
-    // resolverが「not-configured」として全て失敗するため、これを構造的に防ぐ。
-    private static bool NormalizeSignatureProperty(string signature, string fallback, Action<string> setValue)
-    {
-        var normalized = NormalizeSignature(signature);
-        if (string.IsNullOrWhiteSpace(normalized))
-        {
-            normalized = fallback;
-        }
-
-        if (signature == normalized)
-        {
-            return false;
-        }
-
-        setValue(normalized);
-        return true;
     }
 
     private static bool DictionaryListEquals(Dictionary<ulong, List<uint>> left, Dictionary<ulong, List<uint>> right)

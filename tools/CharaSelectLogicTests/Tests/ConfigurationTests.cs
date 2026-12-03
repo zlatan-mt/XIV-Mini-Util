@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using XivMiniUtil;
 using XivMiniUtil.Services.CharaSelect;
+using XivMiniUtil.Services.Common;
 using XivMiniUtil.Services.Market;
 using XivMiniUtil.Services.Shop;
 using XivMiniUtil.Services.TitleBackground;
@@ -19,378 +20,301 @@ internal static partial class TestRunner
         void Test(int order, string name, Func<bool> assertion) =>
             tests.Add(new LogicTestCase(order, name, assertion));
 
-Test(3, "configuration title background properties remain top-level json", () =>
-{
-    var configuration = new Configuration
-    {
-        TitleBackgroundOverrideEnabled = true,
-        TitleBackgroundRuntimeMode = TitleBackgroundRuntimeMode.CharaSelectOnly,
-        TitleBackgroundTerritoryPath = "bg/ffxiv/fst_f1/twn/f1t1/level/f1t1",
-        TitleBackgroundCameraX = 12.5f,
-        TitleBackgroundCharacterPlacementExperimentalApplyMode = TitleBackgroundCharacterPlacementExperimentalApplyMode.ActorPlacementPreviewOnly,
-        TitleBackgroundCharacterSelectOverrideCandidateId = "custom:n4f4",
-        CharaSelectSceneCompositionEnabled = true,
-        CharaSelectSceneProfileId = "custom:n4f4",
-        CharaSelectOverridePositionX = 4.25f,
-        ShopSearchEchoEnabled = false,
-        DesynthMinLevel = 42,
-        ChecklistFeatureEnabled = false,
-        DutyReadySoundDurationSeconds = 12,
-    };
-
-    var json = JsonSerializer.Serialize(configuration);
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
-
-    return json.Contains("\"TitleBackgroundOverrideEnabled\"", StringComparison.Ordinal)
-        && json.Contains("\"TitleBackgroundRuntimeMode\"", StringComparison.Ordinal)
-        && json.Contains("\"TitleBackgroundPhase2MExperimentalApplyMode\"", StringComparison.Ordinal)
-        && !json.Contains("\"TitleBackgroundCharacterPlacementExperimentalApplyMode\"", StringComparison.Ordinal)
-        && json.Contains("\"CharaSelectSceneCompositionEnabled\"", StringComparison.Ordinal)
-        && json.Contains("\"CharaSelectSceneProfileId\"", StringComparison.Ordinal)
-        && json.Contains("\"ShopSearchEchoEnabled\"", StringComparison.Ordinal)
-        && json.Contains("\"ChecklistFeatureEnabled\"", StringComparison.Ordinal)
-        && !json.Contains("TitleBackgroundConfig", StringComparison.Ordinal)
-        && !json.Contains("CharaSelectConfig", StringComparison.Ordinal)
-        && !json.Contains("ShopConfig", StringComparison.Ordinal)
-        && !json.Contains("ChecklistConfig", StringComparison.Ordinal)
-        && restored != null
-        && restored.TitleBackgroundOverrideEnabled
-        && restored.TitleBackgroundRuntimeMode == TitleBackgroundRuntimeMode.CharaSelectOnly
-        && restored.TitleBackgroundTerritoryPath == configuration.TitleBackgroundTerritoryPath
-        && Math.Abs(restored.TitleBackgroundCameraX - configuration.TitleBackgroundCameraX) < 0.001f
-        && restored.TitleBackgroundCharacterPlacementExperimentalApplyMode == configuration.TitleBackgroundCharacterPlacementExperimentalApplyMode
-        && restored.TitleBackgroundCharacterSelectOverrideCandidateId == configuration.TitleBackgroundCharacterSelectOverrideCandidateId
-        && restored.CharaSelectSceneCompositionEnabled
-        && restored.CharaSelectSceneProfileId == configuration.CharaSelectSceneProfileId
-        && Math.Abs(restored.CharaSelectOverridePositionX - configuration.CharaSelectOverridePositionX) < 0.001f
-        && !restored.ShopSearchEchoEnabled
-        && restored.DesynthMinLevel == configuration.DesynthMinLevel
-        && !restored.ChecklistFeatureEnabled
-        && restored.DutyReadySoundDurationSeconds == configuration.DutyReadySoundDurationSeconds;
-});
-
-Test(4, "configuration reads legacy title background character placement json key", () =>
-{
-    const string json = """
+        Test(7, "configuration apply from preserves top-level feature settings and clamps unsafe values", () =>
         {
-          "Version": 7,
-          "TitleBackgroundPhase2MExperimentalApplyMode": 3
-        }
-        """;
+            var target = new Configuration();
+            var source = new Configuration
+            {
+                Version = -1,
+                ShopSearchEchoEnabled = false,
+                ShopSearchWindowEnabled = false,
+                ShopSearchAutoTeleportEnabled = true,
+                ShopSearchAreaPriority = [132, 128],
+                ShopDataVerboseLogging = true,
+                DevModeEnabled = true,
+                UniversalisShowTopThreeListings = true,
+                UniversalisSearchRegionWide = true,
+                DesynthMinLevel = 2000,
+                DesynthMaxLevel = -5,
+                DesynthWarningThreshold = 0,
+                DesynthTargetCount = 1200,
+                NotificationRateLimitRetryMax = 99,
+                DutyReadySoundDurationSeconds = 99,
+                TitleBackgroundCreateSceneSignature = "   ",
+                TitleBackgroundLobbyUpdateSignature = "   ",
+                TitleBackgroundLoadLobbySceneSignature = string.Empty,
+                TitleBackgroundLobbyCurrentMapSignature = "   ",
+                TitleBackgroundSetCameraCurveMidPointSignature = " custom-set-camera-curve-mid-point-sig ",
+                TitleBackgroundCalculateCameraCurveLowAndHighPointSignature = string.Empty,
+            };
 
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
+            target.ApplyFrom(source);
 
-    return restored != null
-        && restored.TitleBackgroundCharacterPlacementExperimentalApplyMode == TitleBackgroundCharacterPlacementExperimentalApplyMode.ActorPlacementPreviewOnly;
-});
+            return target.Version == Configuration.CurrentVersion
+                && !target.ShopSearchEchoEnabled
+                && !target.ShopSearchWindowEnabled
+                && target.ShopSearchAutoTeleportEnabled
+                && target.ShopSearchAreaPriority.SequenceEqual(new uint[] { 132, 128 })
+                && target.ShopDataVerboseLogging
+                && target.DevModeEnabled
+                && target.UniversalisShowTopThreeListings
+                && target.UniversalisSearchRegionWide
+                && target.DesynthMinLevel == 1
+                && target.DesynthMaxLevel == 999
+                && target.DesynthWarningThreshold == 1
+                && target.DesynthTargetCount == 999
+                && target.NotificationRateLimitRetryMax == 10
+                && target.DutyReadySoundDurationSeconds == 30
+                && target.TitleBackgroundCreateSceneSignature == TitleBackgroundKnownSignatures.CreateScene
+                && target.TitleBackgroundLobbyUpdateSignature == TitleBackgroundKnownSignatures.LobbyUpdate
+                && target.TitleBackgroundLoadLobbySceneSignature == TitleBackgroundKnownSignatures.LoadLobbyScene
+                && target.TitleBackgroundLobbyCurrentMapSignature == TitleBackgroundKnownSignatures.LobbyCurrentMap
+                && target.TitleBackgroundSetCameraCurveMidPointSignature == TitleBackgroundKnownSignatures.SetCameraCurveMidPoint
+                && target.TitleBackgroundCalculateCameraCurveLowAndHighPointSignature == TitleBackgroundKnownSignatures.CalculateCameraCurveLowAndHighPoint;
+        });
 
-Test(5, "configuration reads legacy title background character placement json key via newtonsoft", () =>
-{
-    // Dalamud の SavePluginConfig / GetPluginConfig は Newtonsoft.Json を使うため、
-    // System.Text.Json とは別にこの経路でも旧キーが読めることを保証する
-    const string json = """
+        Test(359, "configuration chara select view fields persist as top-level json", () =>
         {
-          "Version": 7,
-          "TitleBackgroundPhase2MExperimentalApplyMode": 3
-        }
-        """;
+            var configuration = new Configuration
+            {
+                TitleBackgroundCharaSelectViewEnabled = true,
+                TitleBackgroundCharaSelectViewCandidateId = "custom:n4f4",
+                TitleBackgroundCharaSelectViewCameraX = 1.5f,
+                TitleBackgroundCharaSelectViewFocusZ = -2.5f,
+                TitleBackgroundCharaSelectViewFovY = 0.9f,
+            };
+            var json = JsonSerializer.Serialize(configuration);
+            var restored = JsonSerializer.Deserialize<Configuration>(json);
+            return json.Contains("\"TitleBackgroundCharaSelectViewEnabled\"", StringComparison.Ordinal)
+                && restored!.TitleBackgroundCharaSelectViewEnabled
+                && restored.TitleBackgroundCharaSelectViewCandidateId == "custom:n4f4"
+                && Math.Abs(restored.TitleBackgroundCharaSelectViewCameraX - 1.5f) < 0.0001f
+                && Math.Abs(restored.TitleBackgroundCharaSelectViewFocusZ - (-2.5f)) < 0.0001f;
+        });
 
-    var restored = Newtonsoft.Json.JsonConvert.DeserializeObject<Configuration>(json);
-    var serialized = restored == null ? string.Empty : Newtonsoft.Json.JsonConvert.SerializeObject(restored);
-
-    return restored != null
-        && restored.TitleBackgroundCharacterPlacementExperimentalApplyMode == TitleBackgroundCharacterPlacementExperimentalApplyMode.ActorPlacementPreviewOnly
-        && serialized.Contains("\"TitleBackgroundPhase2MExperimentalApplyMode\"", StringComparison.Ordinal);
-});
-
-Test(6, "configuration ignores removed chara select experimental stage flags", () =>
-{
-    const string json = """
+        Test(439, "configuration environment noon override flag defaults true and persists as top-level json", () =>
         {
-          "Version": 7,
-          "CharaSelectSceneCompositionEnabled": true,
-          "CharaSelectSceneStageStrategyExperimentalEnabled": true,
-          "CharaSelectSceneStageStrategyOneShotProbeEnabled": true,
-          "CharaSelectSceneStageStrategyLastResult": " observed ",
-          "CharaSelectSceneStageStrategyLastReason": " manual "
-        }
-        """;
+            var defaultConfiguration = new Configuration();
+            var configuration = new Configuration
+            {
+                TitleBackgroundEnvironmentNoonEnabled = false,
+            };
 
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
-    var serialized = JsonSerializer.Serialize(restored);
+            var json = JsonSerializer.Serialize(configuration);
+            var restored = JsonSerializer.Deserialize<Configuration>(json);
 
-    return restored != null
-        && restored.CharaSelectSceneCompositionEnabled
-        && restored.CharaSelectSceneStageStrategyLastResult == " observed "
-        && restored.CharaSelectSceneStageStrategyLastReason == " manual "
-        && !serialized.Contains("CharaSelectSceneStageStrategyExperimentalEnabled", StringComparison.Ordinal)
-        && !serialized.Contains("CharaSelectSceneStageStrategyOneShotProbeEnabled", StringComparison.Ordinal);
-});
+            return defaultConfiguration.TitleBackgroundEnvironmentNoonEnabled
+                && json.Contains("\"TitleBackgroundEnvironmentNoonEnabled\"", StringComparison.Ordinal)
+                && restored != null
+                && !restored.TitleBackgroundEnvironmentNoonEnabled;
+        });
 
-Test(7, "configuration apply from preserves top-level feature settings and clamps unsafe values", () =>
-{
-    var target = new Configuration();
-    var source = new Configuration
-    {
-        Version = -1,
-        ShopSearchEchoEnabled = false,
-        ShopSearchWindowEnabled = false,
-        ShopSearchAutoTeleportEnabled = true,
-        ShopSearchAreaPriority = [132, 128],
-        ShopDataVerboseLogging = true,
-        UniversalisShowTopThreeListings = true,
-        UniversalisSearchRegionWide = true,
-        DesynthMinLevel = 2000,
-        DesynthMaxLevel = -5,
-        DesynthWarningThreshold = 0,
-        DesynthTargetCount = 1200,
-        NotificationRateLimitRetryMax = 99,
-        DutyReadySoundDurationSeconds = 99,
-        CharaSelectOverridePositionX = float.PositiveInfinity,
-        CharaSelectSceneProfileId = " missing-profile ",
-        // 旧バージョン由来の空文字列signature（trim後も空白のみ）を模擬。
-        // 通常経路（ReloadNativeIntegration, useKnownSignaturesForMissing=false）でも
-        // resolverが「not-configured」で失敗しないよう、既知既定値へ補完される契約を固定する。
-        TitleBackgroundCreateSceneSignature = "   ",
-        TitleBackgroundFixOnSignature = string.Empty,
-        TitleBackgroundLobbyUpdateSignature = "   ",
-        TitleBackgroundLoadLobbySceneSignature = string.Empty,
-        TitleBackgroundLobbyCurrentMapSignature = "   ",
-        TitleBackgroundCalculateLobbyCameraLookAtYSignature = string.Empty,
-        // 非空のカスタム値はtrimのみで既知既定値へ上書きされないことも同じ契約内で確認する。
-        TitleBackgroundSetCameraCurveMidPointSignature = " custom-set-camera-curve-mid-point-sig ",
-        TitleBackgroundCalculateCameraCurveLowAndHighPointSignature = string.Empty,
-    };
+        Test(443, "configuration environment clear-sky override flag defaults true and persists as top-level json", () =>
+        {
+            var defaultConfiguration = new Configuration();
+            var configuration = new Configuration
+            {
+                TitleBackgroundEnvironmentClearSkyEnabled = false,
+            };
 
-    target.ApplyFrom(source);
+            var json = JsonSerializer.Serialize(configuration);
+            var restored = JsonSerializer.Deserialize<Configuration>(json);
 
-    return target.Version == Configuration.CurrentVersion
-        && !target.ShopSearchEchoEnabled
-        && !target.ShopSearchWindowEnabled
-        && target.ShopSearchAutoTeleportEnabled
-        && target.ShopSearchAreaPriority.SequenceEqual(new uint[] { 132, 128 })
-        && target.ShopDataVerboseLogging
-        && target.UniversalisShowTopThreeListings
-        && target.UniversalisSearchRegionWide
-        && target.DesynthMinLevel == 1
-        && target.DesynthMaxLevel == 999
-        && target.DesynthWarningThreshold == 1
-        && target.DesynthTargetCount == 999
-        && target.NotificationRateLimitRetryMax == 10
-        && target.DutyReadySoundDurationSeconds == 30
-        && target.CharaSelectOverridePositionX == 0f
-        && target.CharaSelectSceneProfileId == "missing-profile"
-        && target.TitleBackgroundCreateSceneSignature == TitleBackgroundKnownSignatures.CreateScene
-        && target.TitleBackgroundFixOnSignature == TitleBackgroundKnownSignatures.FixOn
-        && target.TitleBackgroundLobbyUpdateSignature == TitleBackgroundKnownSignatures.LobbyUpdate
-        && target.TitleBackgroundLoadLobbySceneSignature == TitleBackgroundKnownSignatures.LoadLobbyScene
-        && target.TitleBackgroundLobbyCurrentMapSignature == TitleBackgroundKnownSignatures.LobbyCurrentMap
-        && target.TitleBackgroundCalculateLobbyCameraLookAtYSignature == TitleBackgroundKnownSignatures.CalculateLobbyCameraLookAtY
-        && target.TitleBackgroundSetCameraCurveMidPointSignature == "custom-set-camera-curve-mid-point-sig"
-        && target.TitleBackgroundCalculateCameraCurveLowAndHighPointSignature == TitleBackgroundKnownSignatures.CalculateCameraCurveLowAndHighPoint;
-});
+            return defaultConfiguration.TitleBackgroundEnvironmentClearSkyEnabled
+                && json.Contains("\"TitleBackgroundEnvironmentClearSkyEnabled\"", StringComparison.Ordinal)
+                && restored != null
+                && !restored.TitleBackgroundEnvironmentClearSkyEnabled;
+        });
 
-Test(148, "title background preset applicator keeps configuration on invalid preset", () =>
-{
-    var configuration = new Configuration
-    {
-        TitleBackgroundSelectedPresetId = "old",
-        TitleBackgroundTerritoryPath = "ffxiv/old/region/level/old",
-        TitleBackgroundCameraX = 99f,
-    };
-    var invalidPreset = new TitleBackgroundPreset
-    {
-        TerritoryPath = "ffxiv/area/region/sample",
-        CameraX = 4f,
-    };
+        Test(694, "configuration ignores legacy checklist settings", () =>
+        {
+            const string json = """
+                {
+                  "Version": 7,
+                  "ShopSearchEchoEnabled": false,
+                  "ChecklistFeatureEnabled": true,
+                  "ChecklistDiscordNotificationEnabled": true,
+                  "ChecklistWeeklyResetDay": 2,
+                  "ChecklistItems": [{ "Title": "Daily" }],
+                  "ChecklistDisabledItemIds": []
+                }
+                """;
 
-    return !TitleBackgroundPresetApplicator.TryApplyPreset(
-            configuration,
-            invalidPreset,
-            "bad",
-            _ => true,
-            out var errorMessage)
-        && !string.IsNullOrWhiteSpace(errorMessage)
-        && configuration.TitleBackgroundSelectedPresetId == "old"
-        && configuration.TitleBackgroundTerritoryPath == "ffxiv/old/region/level/old"
-        && configuration.TitleBackgroundCameraX == 99f;
-});
+            var restored = JsonSerializer.Deserialize<Configuration>(json);
+            var dalamudConfig = Newtonsoft.Json.JsonConvert.DeserializeObject<Configuration>(json);
 
-Test(149, "title background preset applicator keeps configuration when lvb is missing", () =>
-{
-    var configuration = new Configuration
-    {
-        TitleBackgroundSelectedPresetId = "old",
-        TitleBackgroundTerritoryPath = "ffxiv/old/region/level/old",
-        TitleBackgroundCameraX = 99f,
-    };
-    var preset = new TitleBackgroundPreset
-    {
-        TerritoryPath = "ffxiv/area/region/level/sample",
-        CameraX = 4f,
-    };
+            return restored is { ShopSearchEchoEnabled: false, DevModeEnabled: false }
+                && dalamudConfig is { ShopSearchEchoEnabled: false, DevModeEnabled: false }
+                && !JsonSerializer.Serialize(restored).Contains("Checklist", StringComparison.Ordinal)
+                && !Newtonsoft.Json.JsonConvert.SerializeObject(dalamudConfig).Contains("Checklist", StringComparison.Ordinal);
+        });
 
-    return !TitleBackgroundPresetApplicator.TryApplyPreset(
-            configuration,
-            preset,
-            "missing-lvb",
-            _ => false,
-            out var errorMessage)
-        && errorMessage.Contains("LVB", StringComparison.Ordinal)
-        && configuration.TitleBackgroundSelectedPresetId == "old"
-        && configuration.TitleBackgroundTerritoryPath == "ffxiv/old/region/level/old"
-        && configuration.TitleBackgroundCameraX == 99f;
-});
+        Test(695, "dev diagnostics defaults off and drops events while off", () =>
+        {
+            var config = new Configuration();
+            var diagnostics = new DevDiagnosticsService(config);
+            diagnostics.Record("Test", "disabled");
+            return !config.DevModeEnabled
+                && !diagnostics.IsEnabled
+                && diagnostics.EventCount == 0
+                && diagnostics.BuildSnapshotText("test build").Contains("DevMode: OFF", StringComparison.Ordinal);
+        });
 
-Test(344, "configuration chara select anchor fields persist as top-level json", () =>
-{
-    var configuration = new Configuration
-    {
-        TitleBackgroundCharaSelectAnchorEnabled = true,
-        TitleBackgroundCharaSelectAnchorCandidateId = "custom:n4f4",
-        TitleBackgroundCharaSelectAnchorX = 5.5f,
-        TitleBackgroundCharaSelectAnchorY = 2.25f,
-        TitleBackgroundCharaSelectAnchorZ = -7.75f,
-        TitleBackgroundCharaSelectAnchorRotation = 1.5f,
-    };
+        Test(696, "dev diagnostics keeps the latest 200 events in recording order", () =>
+        {
+            var diagnostics = new DevDiagnosticsService(new Configuration { DevModeEnabled = true });
+            for (var index = 0; index <= 200; index++)
+            {
+                diagnostics.Record("Test", $"event-{index:D3}");
+            }
 
-    var json = JsonSerializer.Serialize(configuration);
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
+            var snapshot = diagnostics.BuildSnapshotText("test build");
+            var first = snapshot.IndexOf("event-001", StringComparison.Ordinal);
+            var last = snapshot.IndexOf("event-200", StringComparison.Ordinal);
+            var correct = diagnostics.IsEnabled
+                && diagnostics.EventCount == 200
+                && !snapshot.Contains("event-000", StringComparison.Ordinal)
+                && first >= 0 && last > first;
 
-    return json.Contains("\"TitleBackgroundCharaSelectAnchorEnabled\"", StringComparison.Ordinal)
-        && json.Contains("\"TitleBackgroundCharaSelectAnchorCandidateId\"", StringComparison.Ordinal)
-        && restored!.TitleBackgroundCharaSelectAnchorEnabled
-        && restored.TitleBackgroundCharaSelectAnchorCandidateId == "custom:n4f4"
-        && restored.TitleBackgroundCharaSelectAnchorX == 5.5f
-        && restored.TitleBackgroundCharaSelectAnchorY == 2.25f
-        && restored.TitleBackgroundCharaSelectAnchorZ == -7.75f;
-});
+            diagnostics.Clear();
+            return correct && diagnostics.EventCount == 0;
+        });
 
-Test(359, "configuration chara select view fields persist as top-level json", () =>
-{
-    var configuration = new Configuration
-    {
-        TitleBackgroundCharaSelectViewEnabled = true,
-        TitleBackgroundCharaSelectViewCandidateId = "custom:n4f4",
-        TitleBackgroundCharaSelectViewCameraX = 1.5f,
-        TitleBackgroundCharaSelectViewFocusZ = -2.5f,
-        TitleBackgroundCharaSelectViewFovY = 0.9f,
-    };
-    var json = JsonSerializer.Serialize(configuration);
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
-    return json.Contains("\"TitleBackgroundCharaSelectViewEnabled\"", StringComparison.Ordinal)
-        && restored!.TitleBackgroundCharaSelectViewEnabled
-        && restored.TitleBackgroundCharaSelectViewCandidateId == "custom:n4f4"
-        && Math.Abs(restored.TitleBackgroundCharaSelectViewCameraX - 1.5f) < 0.0001f
-        && Math.Abs(restored.TitleBackgroundCharaSelectViewFocusZ - (-2.5f)) < 0.0001f;
-});
+        Test(697, "dev diagnostics masks webhook URLs and credentials in snapshots", () =>
+        {
+            const string webhook = "https://discord.com/api/webhooks/000/fake-webhook";
+            var diagnostics = new DevDiagnosticsService(new Configuration { DevModeEnabled = true });
+            diagnostics.Record("Test", $"endpoint={webhook} Authorization: Bearer fake-bearer");
 
-Test(366, "configuration anchor frame tag persists as top-level json", () =>
-{
-    var configuration = new Configuration
-    {
-        TitleBackgroundCharaSelectAnchorFrame = "world",
-    };
+            var snapshot = diagnostics.BuildSnapshotText("test build", [("Token", "fake-state-token")]);
+            return snapshot.Contains("DevMode: ON", StringComparison.Ordinal)
+                && snapshot.Contains("[redacted]", StringComparison.Ordinal)
+                && !snapshot.Contains("discord.com/api/webhooks/", StringComparison.Ordinal)
+                && !snapshot.Contains("fake-webhook", StringComparison.Ordinal)
+                && !snapshot.Contains("fake-bearer", StringComparison.Ordinal)
+                && !snapshot.Contains("fake-state-token", StringComparison.Ordinal);
+        });
 
-    var json = JsonSerializer.Serialize(configuration);
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
+        Test(698, "dev diagnostics saves and replaces a single snapshot file", () =>
+        {
+            var directory = Path.Combine(Path.GetTempPath(), $"xmu-diagnostics-test-{Guid.NewGuid():N}");
+            try
+            {
+                var diagnostics = new DevDiagnosticsService(new Configuration { DevModeEnabled = true });
+                diagnostics.Record("Test", "first event");
+                diagnostics.SaveSnapshot(directory, "first build", null, out var firstPath);
+                diagnostics.Clear();
+                var text = diagnostics.SaveSnapshot(directory, "second build", [("State", "Ready")], out var latestPath);
 
-    return json.Contains("\"TitleBackgroundCharaSelectAnchorFrame\"", StringComparison.Ordinal)
-        && restored!.TitleBackgroundCharaSelectAnchorFrame == "world";
-});
+                return firstPath == latestPath
+                    && Path.GetFileName(latestPath) == "dev-diagnostics-latest.txt"
+                    && Directory.GetFiles(directory).Length == 1
+                    && File.ReadAllText(latestPath) == text
+                    && text.Contains("second build", StringComparison.Ordinal)
+                    && text.Contains("State: Ready", StringComparison.Ordinal)
+                    && !text.Contains("first event", StringComparison.Ordinal);
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                {
+                    foreach (var file in Directory.EnumerateFiles(directory))
+                    {
+                        File.Delete(file);
+                    }
+                    Directory.Delete(directory);
+                }
+            }
+        });
 
-Test(378, "configuration persists world experimental fields as top-level json", () =>
-{
-    var configuration = new Configuration
-    {
-        TitleBackgroundCharaSelectAnchorTerritoryTypeId = 816,
-        TitleBackgroundCharaSelectAnchorWorldExperimentalEnabled = true,
-    };
+        Test(722, "Dalamud loads old FRU, CharaSelect and submarine settings with retired keys mixed in", () =>
+        {
+            var settings = Newtonsoft.Json.JsonConvert.DeserializeObject<Configuration>(LegacyFruConfig)!;
+            settings.Initialize(null!);
+            var rewritten = Newtonsoft.Json.JsonConvert.SerializeObject(settings);
+            return RestoredLegacySettings(settings)
+                && !rewritten.Contains("TitleBackgroundPhase2MExperimentalApplyMode")
+                && !rewritten.Contains("TitleBackgroundV2Enabled")
+                && !rewritten.Contains("CharaSelectSceneCompositionEnabled")
+                && !rewritten.Contains("TitleBackgroundFixOnFocusAnchorOverrideEnabled");
+        });
 
-    var json = JsonSerializer.Serialize(configuration);
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
+        Test(723, "legacy base64 import restores the same FRU, emote and submarine settings", () =>
+        {
+            var json = "{\"Version\":1,\"Config\":" + LegacyFruConfig + "}";
+            var payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
+            var target = new Configuration();
+            if (!target.TryParseImport(payload, out var imported, out _))
+                return false;
+            target.ApplyFrom(imported);
+            return RestoredLegacySettings(target);
+        });
 
-    return json.Contains("\"TitleBackgroundCharaSelectAnchorTerritoryTypeId\"", StringComparison.Ordinal)
-        && json.Contains("\"TitleBackgroundCharaSelectAnchorWorldExperimentalEnabled\"", StringComparison.Ordinal)
-        && restored!.TitleBackgroundCharaSelectAnchorTerritoryTypeId == 816
-        && restored.TitleBackgroundCharaSelectAnchorWorldExperimentalEnabled;
-});
-
-Test(416, "phase 0C collection does not write configuration or call Save", () =>
-{
-    var root = FindRepositoryRoot();
-    var timelineText = File.ReadAllText(Path.Combine(root, "projects", "XIV-Mini-Util", "Services", "TitleBackground", "TitleScreenBackgroundService.TimelineDiagnostics.cs"));
-    var add = ExtractMethodBody(timelineText, "public bool TryAddWorldCoordinateSampleFromRun(string runId, string completedAt)");
-    var persist = ExtractMethodBody(timelineText, "private void PersistWorldCoordinateCorrespondenceReport()");
-    var clear = ExtractMethodBody(timelineText, "public void ClearWorldCoordinateSamples()");
-    return add.Length > 0
-        && !add.Contains(".Save(", StringComparison.Ordinal)
-        && !add.Contains("_configuration.TitleBackground", StringComparison.Ordinal)
-        && !persist.Contains(".Save(", StringComparison.Ordinal)
-        && !clear.Contains(".Save(", StringComparison.Ordinal);
-});
-
-Test(423, "configuration fixOn focus anchor override flag persists as top-level json", () =>
-{
-    var configuration = new Configuration
-    {
-        TitleBackgroundFixOnFocusAnchorOverrideEnabled = true,
-    };
-
-    var json = JsonSerializer.Serialize(configuration);
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
-
-    return json.Contains("\"TitleBackgroundFixOnFocusAnchorOverrideEnabled\"", StringComparison.Ordinal)
-        && restored!.TitleBackgroundFixOnFocusAnchorOverrideEnabled;
-});
-
-Test(433, "configuration fixOn passive observation flag persists as top-level json", () =>
-{
-    var configuration = new Configuration
-    {
-        TitleBackgroundFixOnPassiveObservationEnabled = true,
-    };
-
-    var json = JsonSerializer.Serialize(configuration);
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
-
-    return json.Contains("\"TitleBackgroundFixOnPassiveObservationEnabled\"", StringComparison.Ordinal)
-        && restored!.TitleBackgroundFixOnPassiveObservationEnabled;
-});
-
-Test(439, "configuration environment noon override flag defaults true and persists as top-level json", () =>
-{
-    var defaultConfiguration = new Configuration();
-    var configuration = new Configuration
-    {
-        TitleBackgroundEnvironmentNoonEnabled = false,
-    };
-
-    var json = JsonSerializer.Serialize(configuration);
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
-
-    return defaultConfiguration.TitleBackgroundEnvironmentNoonEnabled
-        && json.Contains("\"TitleBackgroundEnvironmentNoonEnabled\"", StringComparison.Ordinal)
-        && restored != null
-        && !restored.TitleBackgroundEnvironmentNoonEnabled;
-});
-
-Test(443, "configuration environment clear-sky override flag defaults true and persists as top-level json", () =>
-{
-    var defaultConfiguration = new Configuration();
-    var configuration = new Configuration
-    {
-        TitleBackgroundEnvironmentClearSkyEnabled = false,
-    };
-
-    var json = JsonSerializer.Serialize(configuration);
-    var restored = JsonSerializer.Deserialize<Configuration>(json);
-
-    return defaultConfiguration.TitleBackgroundEnvironmentClearSkyEnabled
-        && json.Contains("\"TitleBackgroundEnvironmentClearSkyEnabled\"", StringComparison.Ordinal)
-        && restored != null
-        && !restored.TitleBackgroundEnvironmentClearSkyEnabled;
-});
-
+        Test(724, "unsafe saved pose and placement are cleared during initialization", () =>
+        {
+            var settings = new Configuration
+            {
+                TitleBackgroundCharaSelectViewEnabled = true,
+                TitleBackgroundCharaSelectViewPoseCaptured = true,
+                TitleBackgroundCharaSelectViewDirH = float.NaN,
+                TitleBackgroundCharaSelectViewDistance = 3,
+                TitleBackgroundCharaSelectPlacementPositionCaptured = true,
+                TitleBackgroundCharaSelectPlacementRotation = float.PositiveInfinity,
+            };
+            settings.Initialize(null!);
+            return !settings.TitleBackgroundCharaSelectViewPoseCaptured
+                && !settings.TitleBackgroundCharaSelectPlacementPositionCaptured
+                && settings.TitleBackgroundCharaSelectPlacementRotation == 0
+                && JsonSerializer.Serialize(settings).Length > 0;
+        });
     }
+
+    private const string LegacyFruConfig = """
+        {
+          "Version": 7,
+          "TitleBackgroundOverrideEnabled": true,
+          "TitleBackgroundCharacterSelectOverrideCandidateId": "custom:fru-clear-stage",
+          "TitleBackgroundCharaSelectPlacementEnabled": true,
+          "TitleBackgroundEnvironmentNoonEnabled": true,
+          "TitleBackgroundEnvironmentClearSkyEnabled": true,
+          "TitleBackgroundCharaSelectViewEnabled": true,
+          "TitleBackgroundCharaSelectViewCandidateId": "custom:fru-clear-stage",
+          "TitleBackgroundCharaSelectViewPoseCaptured": true,
+          "TitleBackgroundCharaSelectViewDirH": 0.5,
+          "TitleBackgroundCharaSelectViewDirV": 0.25,
+          "TitleBackgroundCharaSelectViewDistance": 3,
+          "TitleBackgroundCharaSelectViewFovY": 0.8,
+          "TitleBackgroundV2Enabled": true,
+          "TitleBackgroundSelectedPresetId": "old preset",
+          "TitleBackgroundPhase2MExperimentalApplyMode": 3,
+          "TitleBackgroundFixOnFocusAnchorOverrideEnabled": true,
+          "TitleBackgroundCharaSelectAnchorWorldExperimentalEnabled": true,
+          "TitleBackgroundManualCandidateSlot1TerritoryTypeId": 999,
+          "TitleBackgroundSettingsDisplayMode": "Developer",
+          "CharaSelectSceneCompositionEnabled": true,
+          "CharaSelectPrefetchEnabled": true,
+          "CharaSelectEmoteEnabled": true,
+          "CharaSelectSelectedEmotes": {"42": 77},
+          "CharaSelectEmotePresets": {"42": [76, 77]},
+          "CharaSelectActiveEmotePresetIndexes": {"42": 1},
+          "CharaSelectLastRecordedEmotes": {"42": 78},
+          "SubmarineTrackerEnabled": false,
+          "SubmarineNotificationEnabled": true,
+          "ShopSearchEchoEnabled": false
+        }
+        """;
+
+    private static bool RestoredLegacySettings(Configuration settings)
+        => settings.TitleBackgroundOverrideEnabled
+            && settings.TitleBackgroundCharacterSelectOverrideCandidateId == "custom:fru-clear-stage"
+            && settings.TitleBackgroundCharaSelectPlacementEnabled
+            && settings.TitleBackgroundCharaSelectPlacementCandidateId == "custom:fru-clear-stage"
+            && settings.TitleBackgroundEnvironmentNoonEnabled && settings.TitleBackgroundEnvironmentClearSkyEnabled
+            && settings.TitleBackgroundCharaSelectViewEnabled && settings.TitleBackgroundCharaSelectViewPoseCaptured
+            && settings.TitleBackgroundCharaSelectViewCandidateId == "custom:fru-clear-stage"
+            && settings.TitleBackgroundCharaSelectViewDirH == 0.5f && settings.TitleBackgroundCharaSelectViewDistance == 3
+            && settings.CharaSelectEmoteEnabled && settings.CharaSelectSelectedEmotes[42] == 77
+            && settings.CharaSelectEmotePresets[42].SequenceEqual(new uint[] { 76, 77 })
+            && settings.CharaSelectActiveEmotePresetIndexes[42] == 1 && settings.CharaSelectLastRecordedEmotes[42] == 78
+            && !settings.SubmarineTrackerEnabled && settings.SubmarineNotificationEnabled && !settings.ShopSearchEchoEnabled;
 }

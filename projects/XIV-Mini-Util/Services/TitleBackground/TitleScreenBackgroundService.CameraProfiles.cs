@@ -1,244 +1,212 @@
-// Path: projects/XIV-Mini-Util/Services/TitleBackground/TitleScreenBackgroundService.CameraProfiles.cs
-// Description: TitleBackground の character-select camera profile 解決と legacy visible profile 操作を提供する
-// Reason: カメラプロファイル関連 UI 補助処理を TitleScreenBackgroundService の本体状態管理から分離するため
-using System.Numerics;
-using XivMiniUtil.Services.CharaSelect;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Game.Control;
 
 namespace XivMiniUtil.Services.TitleBackground;
 
+internal readonly record struct TitleBackgroundCameraPose(float Yaw, float Pitch, float Distance, float FovY)
+{
+    public bool IsUsable => float.IsFinite(Yaw) && float.IsFinite(Pitch)
+        && float.IsFinite(Distance) && Distance is > 0f and <= 1000f
+        && float.IsFinite(FovY) && FovY is >= 0.01f and <= 180f;
+}
+
+internal sealed class TitleBackgroundCameraReplay
+{
+    private int _attempts;
+    private int _settleFrames;
+    private int _lastApplyFrame;
+    private int _lastAttemptFrame;
+    private bool _stopped;
+    public bool SavedViewApplied { get; set; }
+
+    public void Reset()
+    {
+        _attempts = 5;
+        _settleFrames = 8;
+        _lastApplyFrame = _lastAttemptFrame = -1;
+        SavedViewApplied = _stopped = false;
+    }
+
+    public void Stop() => _stopped = true;
+
+    public bool CanApply(bool savedView, bool afterCurveOriginal, int frame)
+        => !_stopped && (savedView ? afterCurveOriginal
+            : _attempts > 0 && _settleFrames > 0 && _lastApplyFrame != frame);
+
+    public void RecordMissingCamera(int frame)
+    {
+        if (_lastAttemptFrame == frame)
+            return;
+        _lastAttemptFrame = frame;
+        _attempts--;
+    }
+
+    public bool RecordDefaultApplied(int frame)
+    {
+        _lastApplyFrame = frame;
+        return --_settleFrames == 7;
+    }
+
+    public static float ResolveFacingOffset(string candidate, bool captured, string calibratedCandidate, float offset)
+        => captured && candidate == calibratedCandidate && float.IsFinite(offset) ? offset : 0f;
+}
+
 public sealed unsafe partial class TitleScreenBackgroundService
 {
-    private TitleBackgroundCharacterSelectCameraProfile ResolveCurrentTitleBackgroundCameraProfile(string? candidateId = null)
+    private readonly TitleBackgroundCameraReplay _cameraReplay = new();
+    private TitleBackgroundCameraPose? _defaultCameraPose;
+    private int _frameworkFrame;
+
+    private void ResetCamera()
     {
-        var resolvedCandidateId = string.IsNullOrWhiteSpace(candidateId)
-            ? ResolveCurrentOverrideCandidate().Id
-            : candidateId;
-        return TitleBackgroundCharacterSelectOverrideCandidateRegistry.TryGetPreferredCameraProfile(
-                resolvedCandidateId,
-                _configuration.TitleBackgroundCharaSelectCameraFramingMode,
-                _configuration.TitleBackgroundCapturedCameraProfileEnabled,
-                _configuration.TitleBackgroundCapturedDirH,
-                _configuration.TitleBackgroundCapturedDirV,
-                _configuration.TitleBackgroundCapturedDistance,
-                BuildCapturedProfilePosition(),
-                BuildCapturedProfileLookAt(),
-                out var profile)
-            ? profile
-            : TitleBackgroundCharacterSelectCameraProfile.None;
+        _defaultCameraPose = null;
+        _cameraReplay.Reset();
     }
 
-    private Vector3 BuildCapturedProfilePosition()
+    private void ArmCamera(TitleBackgroundScene scene)
     {
-        return new Vector3(
-            _configuration.TitleBackgroundCapturedPositionX,
-            _configuration.TitleBackgroundCapturedPositionY,
-            _configuration.TitleBackgroundCapturedPositionZ);
+        if (!scene.Candidate.ApprovedStaticAnchor.HasValue
+            && !(scene.Candidate.RequiresSourceBackedLayout && HasSavedPlacement(scene.Candidate)))
+            _defaultCameraPose = new TitleBackgroundCameraPose(0f, 0.15f, 2.6f,
+                TitleBackgroundCameraMath.ClampFovY(_configuration.TitleBackgroundFovY));
     }
 
-    private Vector3 BuildCapturedProfileLookAt()
+    private bool TryGetSavedCameraPose(string candidateId, out TitleBackgroundCameraPose pose)
     {
-        return new Vector3(
-            _configuration.TitleBackgroundCapturedLookAtX,
-            _configuration.TitleBackgroundCapturedLookAtY,
-            _configuration.TitleBackgroundCapturedLookAtZ);
+        pose = new TitleBackgroundCameraPose(_configuration.TitleBackgroundCharaSelectViewDirH,
+            _configuration.TitleBackgroundCharaSelectViewDirV, _configuration.TitleBackgroundCharaSelectViewDistance,
+            _configuration.TitleBackgroundCharaSelectViewFovY);
+        return _configuration.TitleBackgroundCharaSelectViewEnabled
+            && _configuration.TitleBackgroundCharaSelectViewPoseCaptured
+            && _configuration.TitleBackgroundCharaSelectViewCandidateId == candidateId && pose.IsUsable;
     }
 
-    private static string BuildVisibleProfileAppliedState(
-        TitleBackgroundCharacterSelectCameraProfile profile,
-        bool runtimeHasProfilePose,
-        bool cameraFramingApplied)
+    private void TryMaintainCameraFromHook(TitleBackgroundScene scene, nint self = 0)
     {
-        if (!profile.HasProfile)
+        try
         {
-            return "False";
+            MaintainCamera(scene, self);
         }
-
-        if (runtimeHasProfilePose)
+        catch (Exception ex)
         {
-            return "True";
+            _cameraReplay.Stop();
+            RecordError(ex, "camera-replay");
         }
-
-        return cameraFramingApplied ? "Partial" : "False";
     }
 
-    private static string BuildCameraProfileApplyRoute(
-        TitleBackgroundCharacterSelectCameraProfile profile,
-        bool runtimeHasProfilePose,
-        bool cameraFramingApplied)
+    private void MaintainCamera(TitleBackgroundScene scene, nint self = 0)
     {
-        if (!profile.HasProfile)
+        var savedView = TryGetSavedCameraPose(scene.Candidate.Id, out var savedPose);
+        var selectedPose = savedView ? savedPose : _defaultCameraPose;
+        if (selectedPose is not { IsUsable: true } pose
+            || !_cameraReplay.CanApply(savedView, self != 0, _frameworkFrame) || !CanWriteScene(scene))
+            return;
+
+        var manager = CameraManager.Instance();
+        var camera = manager == null ? null : manager->LobbyCamera;
+        if (camera == null)
         {
-            return "none";
+            if (!savedView)
+                _cameraReplay.RecordMissingCamera(_frameworkFrame);
+            return;
         }
+        if (self != 0 && self != (nint)camera)
+            return;
 
-        if (string.Equals(profile.ProfileSource, "captured", StringComparison.Ordinal))
+        camera->DirH = pose.Yaw;
+        camera->DirV = pose.Pitch;
+        camera->Distance = pose.Distance;
+        camera->InterpDistance = pose.Distance;
+        camera->FoV = pose.FovY;
+        if (savedView)
         {
-            return runtimeHasProfilePose ? "captured-profile" : "none";
+            if (!scene.Candidate.ApprovedStaticAnchor.HasValue
+                && _charaSelectService.TryResolveCurrentCharaSelectActor(out var actor) && actor.Valid)
+            {
+                var offset = TitleBackgroundCameraReplay.ResolveFacingOffset(scene.Candidate.Id,
+                    _configuration.TitleBackgroundCharaSelectFacingCalibrationCaptured,
+                    _configuration.TitleBackgroundCharaSelectFacingCalibrationCandidateId,
+                    _configuration.TitleBackgroundCharaSelectFacingCalibrationOffset);
+                var yaw = TitleBackgroundCameraMath.NormalizeRadians(pose.Yaw + offset);
+                if (float.IsFinite(yaw))
+                    ((Character*)actor.CharacterAddress)->SetRotation(yaw);
+            }
+
+            if (!_cameraReplay.SavedViewApplied)
+                RecordDevEvent("saved-view-replayed");
+            _cameraReplay.SavedViewApplied = true;
         }
-
-        return runtimeHasProfilePose
-            ? "one-shot-setup"
-            : cameraFramingApplied ? "generated-curve" : "none";
-    }
-
-    public IReadOnlyList<string> GetTitleBackgroundCameraProfileDiagnosticLines()
-    {
-        var cameraProfile = ResolveCurrentTitleBackgroundCameraProfile();
-        var titleBackgroundProfileLabel = cameraProfile.HasProfile
-            ? $"{cameraProfile.ProfileId} / {cameraProfile.ProfileSource}"
-            : "none";
-        var poseAvailable = TryBuildPresetCameraRuntimePose(out var titlePose, out var poseError);
-        var hasCurrent = TryGetLatestPhase2CTimelineSnapshot(out var current);
-        var currentDirH = hasCurrent ? current.LobbyDirH ?? current.DirH : null;
-        var currentDirV = hasCurrent ? current.LobbyDirV ?? current.DirV : null;
-        var currentDistance = hasCurrent ? current.LobbyDistance ?? current.Distance : null;
-        var currentPosition = hasCurrent ? current.SceneCameraPosition : _cameraObservation.LastPostFixOnSceneCameraPosition;
-        var currentLookAt = hasCurrent ? current.SceneCameraLookAtVector ?? current.LobbyLastLookAtVector : _cameraObservation.LastPostFixOnLookAtVector;
-        var legacyRoute = _charaSelectService?.GetLegacyCompositionRouteSnapshot()
-            ?? CharaSelectCompositionRouteRuntimeSnapshot.Empty;
-        var bridgeRoute = _charaSelectService?.GetTitleBackgroundBridgeRouteSnapshot()
-            ?? CharaSelectCompositionRouteRuntimeSnapshot.Empty;
-        var capturedProfileAvailable = _configuration.TitleBackgroundCapturedCameraProfileEnabled
-            && _configuration.TitleBackgroundCapturedDistance > 0f;
-        float? legacyDirH = capturedProfileAvailable ? _configuration.TitleBackgroundCapturedDirH : currentDirH;
-        float? legacyDirV = capturedProfileAvailable ? _configuration.TitleBackgroundCapturedDirV : currentDirV;
-        float? legacyDistance = capturedProfileAvailable ? _configuration.TitleBackgroundCapturedDistance : currentDistance;
-        Vector3? legacyPosition = capturedProfileAvailable ? BuildCapturedProfilePosition() : currentPosition;
-        Vector3? legacyLookAt = capturedProfileAvailable ? BuildCapturedProfileLookAt() : currentLookAt;
-        var legacyProfileId = capturedProfileAvailable
-            ? "n4f4-visible-captured"
-            : FormatNone(legacyRoute.ProfileId);
-
-        return
-        [
-            "Legacy composition ON snapshot",
-            $"legacy.enabled={legacyRoute.LegacyEnabled}",
-            $"legacy.characterVisible={BuildCharacterVisibleLabel()}",
-            $"legacy.currentDirH={FormatFloat(legacyDirH)}",
-            $"legacy.currentDirV={FormatFloat(legacyDirV)}",
-            $"legacy.currentDistance={FormatFloat(legacyDistance)}",
-            $"legacy.currentPosition={FormatVector(legacyPosition)}",
-            $"legacy.currentLookAt={FormatVector(legacyLookAt)}",
-            $"legacy.profileId={legacyProfileId}",
-            $"legacy.applyRoute={FormatNone(legacyRoute.ApplyRoute)}",
-            $"legacy.clientSelectDataPatched={legacyRoute.ClientSelectDataPatched}",
-            $"legacy.refreshDisplayCalled={legacyRoute.RefreshDisplayCalled}",
-            $"legacy.updateDisplayDetourCalled={legacyRoute.UpdateDisplayDetourCalled}",
-            $"legacy.cameraSource={(capturedProfileAvailable ? "LobbyCamera" : legacyRoute.CameraSource)}",
-            "Title Background bridge snapshot",
-            $"bridge.enabled={bridgeRoute.BridgeEnabled}",
-            $"bridge.characterVisible={BuildCharacterVisibleLabel()}",
-            $"bridge.currentDirH={FormatFloat(currentDirH)}",
-            $"bridge.currentDirV={FormatFloat(currentDirV)}",
-            $"bridge.currentDistance={FormatFloat(currentDistance)}",
-            $"bridge.currentPosition={FormatVector(currentPosition)}",
-            $"bridge.currentLookAt={FormatVector(currentLookAt)}",
-            $"bridge.profileId={titleBackgroundProfileLabel}",
-            $"bridge.applyRoute={BuildCameraProfileApplyRoute(cameraProfile, _charaSelectCameraAdapter.RuntimeState.HasCameraPose, GetPhase2GApplyCount() > 0)}",
-            $"bridge.clientSelectDataPatched={bridgeRoute.ClientSelectDataPatched}",
-            $"bridge.refreshDisplayCalled={bridgeRoute.RefreshDisplayCalled}",
-            $"bridge.updateDisplayDetourCalled={bridgeRoute.UpdateDisplayDetourCalled}",
-            $"bridge.cameraSource={bridgeRoute.CameraSource}",
-            "Delta",
-            $"dirH.delta={FormatFloatDelta(currentDirH, legacyDirH)}",
-            $"dirV.delta={FormatFloatDelta(currentDirV, legacyDirV)}",
-            $"distance.delta={FormatFloatDelta(currentDistance, legacyDistance)}",
-            $"position.delta={FormatVectorDelta(currentPosition, legacyPosition)}",
-            $"lookAt.delta={FormatVectorDelta(currentLookAt, legacyLookAt)}",
-            "Legacy shooting composition camera profile: none observed in reusable profile resolver",
-            $"Title Background camera profile: {titleBackgroundProfileLabel}",
-            $"Captured camera profile enabled={_configuration.TitleBackgroundCapturedCameraProfileEnabled}",
-            $"Captured camera profile source={FormatNone(_configuration.TitleBackgroundCapturedCameraProfileSource)}",
-            $"Captured camera profile capturedAt={FormatNone(_configuration.TitleBackgroundCapturedCameraProfileCapturedAt)}",
-            $"Captured camera profile dirH={FormatFloat(_configuration.TitleBackgroundCapturedDirH)}",
-            $"Captured camera profile dirV={FormatFloat(_configuration.TitleBackgroundCapturedDirV)}",
-            $"Captured camera profile distance={FormatFloat(_configuration.TitleBackgroundCapturedDistance)}",
-            $"Captured camera profile position={FormatVector(BuildCapturedProfilePosition())}",
-            $"Captured camera profile lookAt={FormatVector(BuildCapturedProfileLookAt())}",
-            $"Title Background camera profile yaw={FormatFloat(poseAvailable ? titlePose.Yaw : null)}",
-            $"Title Background camera profile pitch={FormatFloat(poseAvailable ? titlePose.Pitch : null)}",
-            $"Title Background camera profile distance={FormatFloat(poseAvailable ? titlePose.Distance : null)}",
-            $"Title Background camera profile lookAtOffset={FormatVector(cameraProfile.LookAtOffset)}",
-            $"Title Background camera profile positionOffset={FormatVector(cameraProfile.PositionOffset)}",
-            $"Title Background camera profile error={FormatNone(poseAvailable ? string.Empty : poseError)}",
-            $"Difference yaw delta={FormatFloatDelta(currentDirH, legacyDirH)}",
-            $"Difference pitch delta={FormatFloatDelta(currentDirV, legacyDirV)}",
-            $"Difference distance delta={FormatFloatDelta(currentDistance, legacyDistance)}",
-            $"Difference lookAt delta={FormatVectorDelta(currentLookAt, legacyLookAt)}",
-            $"current camera capture currentDirH={FormatFloat(currentDirH)}",
-            $"current camera capture currentDirV={FormatFloat(currentDirV)}",
-            $"current camera capture currentDistance={FormatFloat(currentDistance)}",
-            $"current camera capture currentPosition={FormatVector(currentPosition)}",
-            $"current camera capture currentLookAt={FormatVector(currentLookAt)}",
-        ];
-    }
-
-    private string BuildCharacterVisibleLabel()
-    {
-        return _configuration.TitleBackgroundCharacterVisualStatus == TitleBackgroundCharacterVisualStatus.Visible
-            ? "True"
-            : _configuration.TitleBackgroundCharacterVisualStatus == TitleBackgroundCharacterVisualStatus.Unknown
-                ? "Unknown"
-                : "False";
-    }
-
-    public bool CaptureLegacyVisibleCameraProfile(out string message)
-    {
-        if (!TryCaptureActiveCameraSnapshot(out var activeCamera, out var activeError))
+        else if (_cameraReplay.RecordDefaultApplied(_frameworkFrame))
         {
-            message = $"capture failed: {activeError}";
+            RecordDevEvent("default-framing-applied");
+        }
+    }
+
+    internal bool IsCharaSelectViewCaptureAvailable()
+        => _scene is { } scene && CanWriteScene(scene);
+
+    internal bool HasSavedCharaSelectView()
+        => _configuration.TitleBackgroundCharaSelectViewEnabled
+            || _configuration.TitleBackgroundCharaSelectViewPoseCaptured
+            || _configuration.TitleBackgroundCharaSelectFacingCalibrationCaptured;
+
+    internal void ResetSavedCharaSelectView()
+    {
+        _configuration.ResetSavedCharaSelectView();
+        ResetCamera();
+        if (_scene.HasValue)
+            _reloadRequested = true;
+        _configuration.Save();
+        RecordDevEvent("view-reset");
+    }
+
+    public bool TryCaptureCharaSelectViewFromCurrentCamera(out string status)
+    {
+        if (_scene is not { } scene || !CanWriteScene(scene))
+        {
+            status = "背景が表示されているキャラ選択画面で保存してください。";
             return false;
         }
 
-        var lobbyCaptured = TryCaptureLobbyCameraSnapshot(out var lobbyCamera, out _);
-        var dirH = lobbyCaptured ? lobbyCamera.DirH ?? activeCamera.DirH : activeCamera.DirH;
-        var dirV = lobbyCaptured ? lobbyCamera.DirV ?? activeCamera.DirV : activeCamera.DirV;
-        var distance = lobbyCaptured ? lobbyCamera.Distance ?? activeCamera.Distance : activeCamera.Distance;
-        var capture = TitleBackgroundCapturedCameraProfileLogic.Validate(new TitleBackgroundCapturedCameraProfileInput(
-            _configuration.CharaSelectSceneCompositionEnabled,
-            _configuration.TitleBackgroundCharacterVisualStatus,
-            dirH,
-            dirV,
-            distance,
-            activeCamera.SceneCameraPosition,
-            activeCamera.LookAtVector));
-        if (!capture.Success)
+        try
         {
-            message = $"capture failed: {capture.FailureReason}";
-            return false;
+            var manager = CameraManager.Instance();
+            var lobbyCamera = manager == null ? null : manager->LobbyCamera;
+            var camera = manager == null ? null : manager->GetActiveCamera();
+            if (lobbyCamera != null && camera == &lobbyCamera->Camera)
+            {
+                var pose = new TitleBackgroundCameraPose(camera->DirH, camera->DirV, camera->Distance, camera->FoV);
+                var position = camera->CameraBase.SceneCamera.Position;
+                var focus = camera->CameraBase.SceneCamera.LookAtVector;
+                if (pose.IsUsable && TitleBackgroundCameraMath.IsFiniteVector(position)
+                    && TitleBackgroundCameraMath.IsFiniteVector(focus))
+                {
+                    _configuration.TitleBackgroundCharaSelectViewCandidateId = scene.Candidate.Id;
+                    _configuration.TitleBackgroundCharaSelectViewDirH = pose.Yaw;
+                    _configuration.TitleBackgroundCharaSelectViewDirV = pose.Pitch;
+                    _configuration.TitleBackgroundCharaSelectViewDistance = pose.Distance;
+                    _configuration.TitleBackgroundCharaSelectViewFovY = pose.FovY;
+                    _configuration.TitleBackgroundCharaSelectViewCameraX = position.X;
+                    _configuration.TitleBackgroundCharaSelectViewCameraY = position.Y;
+                    _configuration.TitleBackgroundCharaSelectViewCameraZ = position.Z;
+                    _configuration.TitleBackgroundCharaSelectViewFocusX = focus.X;
+                    _configuration.TitleBackgroundCharaSelectViewFocusY = focus.Y;
+                    _configuration.TitleBackgroundCharaSelectViewFocusZ = focus.Z;
+                    _configuration.TitleBackgroundCharaSelectViewPoseCaptured = true;
+                    _configuration.TitleBackgroundCharaSelectViewEnabled = true;
+                    _configuration.Save();
+                    RecordDevEvent("view-saved");
+                    status = "構図を保存しました。次回から自動で再現します。";
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex, "view-save");
         }
 
-        _configuration.TitleBackgroundCapturedCameraProfileEnabled = true;
-        _configuration.TitleBackgroundCapturedCameraProfileSource = capture.Source;
-        _configuration.TitleBackgroundCapturedDirH = capture.DirH;
-        _configuration.TitleBackgroundCapturedDirV = capture.DirV;
-        _configuration.TitleBackgroundCapturedDistance = capture.Distance;
-        _configuration.TitleBackgroundCapturedPositionX = capture.Position.X;
-        _configuration.TitleBackgroundCapturedPositionY = capture.Position.Y;
-        _configuration.TitleBackgroundCapturedPositionZ = capture.Position.Z;
-        _configuration.TitleBackgroundCapturedLookAtX = capture.LookAt.X;
-        _configuration.TitleBackgroundCapturedLookAtY = capture.LookAt.Y;
-        _configuration.TitleBackgroundCapturedLookAtZ = capture.LookAt.Z;
-        _configuration.TitleBackgroundCapturedCameraProfileCapturedAt = DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz");
-        _configuration.Save();
-        message = $"captured {FormatFloat(capture.DirH)} / {FormatFloat(capture.DirV)} / {FormatFloat(capture.Distance)}";
-        return true;
-    }
-
-    public void ClearLegacyVisibleCameraProfile()
-    {
-        _configuration.TitleBackgroundCapturedCameraProfileEnabled = false;
-        _configuration.TitleBackgroundCapturedCameraProfileSource = string.Empty;
-        _configuration.TitleBackgroundCapturedDirH = 0f;
-        _configuration.TitleBackgroundCapturedDirV = 0f;
-        _configuration.TitleBackgroundCapturedDistance = 0f;
-        _configuration.TitleBackgroundCapturedPositionX = 0f;
-        _configuration.TitleBackgroundCapturedPositionY = 0f;
-        _configuration.TitleBackgroundCapturedPositionZ = 0f;
-        _configuration.TitleBackgroundCapturedLookAtX = 0f;
-        _configuration.TitleBackgroundCapturedLookAtY = 0f;
-        _configuration.TitleBackgroundCapturedLookAtZ = 0f;
-        _configuration.TitleBackgroundCapturedCameraProfileCapturedAt = string.Empty;
-        _configuration.Save();
+        status = "カメラ情報を取得できませんでした。";
+        return false;
     }
 }

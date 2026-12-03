@@ -39,7 +39,10 @@ public sealed class JobService
 
     public bool IsCrafter => CurrentClassJobId.HasValue && CrafterJobIds.Contains(CurrentClassJobId.Value);
 
-    public bool IsBattleJob => CurrentClassJobId.HasValue && !CrafterJobIds.Contains(CurrentClassJobId.Value);
+    public bool IsBattleJob => _playerState.IsLoaded
+        && _playerState.ClassJob.ValueNullable is { } job && IsCombatRole(job.Role);
+
+    internal static bool IsCombatRole(byte role) => role is >= 1 and <= 4;
 
     public bool CheckJobCondition(JobCondition condition)
     {

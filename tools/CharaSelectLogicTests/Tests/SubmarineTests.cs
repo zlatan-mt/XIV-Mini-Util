@@ -13,7 +13,7 @@ internal static partial class TestRunner
 
         var nowUtc = new DateTime(2026, 8, 26, 12, 0, 0, DateTimeKind.Utc);
 
-        Test(519, "submarine summary reports no next return when all entries are non-future", () =>
+        Test(519, "submarine summary excludes legacy completed entries with zero return time", () =>
         {
             var summary = SubmarineSummaryCalculator.Calculate(
                 new Dictionary<ulong, CharacterSubmarines>
@@ -25,7 +25,7 @@ internal static partial class TestRunner
                         [
                             new() { Name = "完了", Status = SubmarineStatus.Completed, ReturnTime = nowUtc.AddHours(-2) },
                             new() { Name = "期限超過", Status = SubmarineStatus.Exploring, ReturnTime = nowUtc.AddMinutes(-1) },
-                            new() { Name = "未出港", Status = SubmarineStatus.Unknown, ReturnTime = DateTime.UnixEpoch },
+                            new() { Name = "未出港", Status = SubmarineStatus.Completed, ReturnTime = DateTime.UnixEpoch },
                         ],
                     },
                 },

@@ -28,13 +28,18 @@ public sealed class HomeTab : ITabComponent
     private readonly MateriaRetrievalService _materiaRetrievalService;
     private readonly DesynthService _desynthService;
     private readonly InventoryCacheService _inventoryCacheService;
-    private readonly bool _materiaFeatureEnabled;
-    private readonly bool _desynthFeatureEnabled;
 
-    private string? _lastResultMessage;
+    private volatile string? _lastResultMessage;
     private bool _isVisible;
     private bool _refreshRequested = true;
     private InventoryPreviewSnapshot _snapshot = InventoryPreviewSnapshot.Empty;
+
+    private MateriaRetrievalQueueSnapshot? _renderedQueueSnapshot;
+    private string _queueCountText = string.Empty;
+    private string _queueSuccessText = string.Empty;
+    private string _queueFailureText = string.Empty;
+    private string _waitingNamesText = string.Empty;
+    private string _failureReasonsText = string.Empty;
 
     private bool _openDesynthConfirm;
     private DesynthConfirmData? _desynthConfirmData;
@@ -46,17 +51,13 @@ public sealed class HomeTab : ITabComponent
         MateriaExtractService materiaService,
         MateriaRetrievalService materiaRetrievalService,
         DesynthService desynthService,
-        InventoryCacheService inventoryCacheService,
-        bool materiaFeatureEnabled,
-        bool desynthFeatureEnabled)
+        InventoryCacheService inventoryCacheService)
     {
         _configuration = configuration;
         _materiaService = materiaService;
         _materiaRetrievalService = materiaRetrievalService;
         _desynthService = desynthService;
         _inventoryCacheService = inventoryCacheService;
-        _materiaFeatureEnabled = materiaFeatureEnabled;
-        _desynthFeatureEnabled = desynthFeatureEnabled;
     }
 
     public string? LastResultMessage => _lastResultMessage;
@@ -89,8 +90,16 @@ public sealed class HomeTab : ITabComponent
 
     private void RefreshSnapshotIfNeeded(bool force = false)
     {
+        if (!_configuration.MateriaFeatureEnabled && !_configuration.DesynthFeatureEnabled)
+        {
+            _snapshot = InventoryPreviewSnapshot.Empty;
+            _refreshRequested = true;
+            return;
+        }
+
         var request = BuildDesynthPreviewRequest();
-        _snapshot = _inventoryCacheService.GetSnapshot(request, force || _refreshRequested);
+        _snapshot = _inventoryCacheService.GetSnapshot(request, _configuration.MateriaFeatureEnabled, _configuration.DesynthFeatureEnabled,
+            force || _refreshRequested);
         _refreshRequested = false;
     }
 
@@ -101,7 +110,7 @@ public sealed class HomeTab : ITabComponent
             return;
         }
 
-        var disabled = !_materiaFeatureEnabled;
+        var disabled = !_configuration.MateriaFeatureEnabled;
         if (disabled)
         {
             ImGui.Text("現在は無効中です。");
@@ -116,7 +125,7 @@ public sealed class HomeTab : ITabComponent
         }
 
         var enabled = _materiaService.IsEnabled;
-        if (ImGui.Checkbox("自動精製を有効化", ref enabled) && _materiaFeatureEnabled)
+        if (ImGui.Checkbox("自動精製を有効化", ref enabled) && _configuration.MateriaFeatureEnabled)
         {
             if (enabled)
             {
@@ -144,33 +153,30 @@ public sealed class HomeTab : ITabComponent
         if (ImGui.BeginTable("MateriaRetrievalSummary", 2, ImGuiTableFlags.SizingFixedFit))
         {
             var snapshot = _materiaRetrievalService.QueueSnapshot;
-            DrawSummaryRow("キュー", $"残り {snapshot.RemainingCount}件（実行中 {snapshot.RunningCount} / 待機 {snapshot.WaitingCount}）");
+            if (!ReferenceEquals(snapshot, _renderedQueueSnapshot))
+            {
+                _renderedQueueSnapshot = snapshot;
+                _queueCountText = $"残り {snapshot.RemainingCount}件（実行中 {snapshot.RunningCount} / 待機 {snapshot.WaitingCount}）";
+                _queueSuccessText = $"{snapshot.SuccessCount}件";
+                _queueFailureText = $"{snapshot.FailureCount}件 / 中止・スキップ {snapshot.SkippedCount}件";
+                _waitingNamesText = string.Join("、", snapshot.WaitingItemNames);
+                if (snapshot.AdditionalWaitingCount > 0)
+                    _waitingNamesText += $"、ほか {snapshot.AdditionalWaitingCount}件";
+                _failureReasonsText = string.Join(" / ", snapshot.FailureReasonLines);
+                if (snapshot.AdditionalFailureReasonCount > 0)
+                    _failureReasonsText += $" / ほか {snapshot.AdditionalFailureReasonCount}件";
+            }
+
+            DrawSummaryRow("キュー", _queueCountText);
             DrawSummaryRow("状態", _materiaRetrievalService.StatusText);
             DrawSummaryRow("実行中", snapshot.RunningItemName);
             DrawSummaryRow("待機先頭", snapshot.WaitingHeadName);
-            DrawSummaryRow("成功数", $"{snapshot.SuccessCount}件");
-            DrawSummaryRow("失敗数", $"{snapshot.FailureCount}件 / 中止・スキップ {snapshot.SkippedCount}件");
-            if (snapshot.WaitingItemNames.Count > 0)
-            {
-                var waitingNames = string.Join("、", snapshot.WaitingItemNames);
-                if (snapshot.AdditionalWaitingCount > 0)
-                {
-                    waitingNames += $"、ほか {snapshot.AdditionalWaitingCount}件";
-                }
-
-                DrawSummaryRow("待機一覧", waitingNames);
-            }
-
-            if (snapshot.FailureReasonLines.Count > 0)
-            {
-                var failureReasons = string.Join(" / ", snapshot.FailureReasonLines);
-                if (snapshot.AdditionalFailureReasonCount > 0)
-                {
-                    failureReasons += $" / ほか {snapshot.AdditionalFailureReasonCount}件";
-                }
-
-                DrawSummaryRow("失敗・中止理由", failureReasons);
-            }
+            DrawSummaryRow("成功数", _queueSuccessText);
+            DrawSummaryRow("失敗数", _queueFailureText);
+            if (_waitingNamesText.Length > 0)
+                DrawSummaryRow("待機一覧", _waitingNamesText);
+            if (_failureReasonsText.Length > 0)
+                DrawSummaryRow("失敗・中止理由", _failureReasonsText);
 
             ImGui.EndTable();
         }
@@ -191,7 +197,7 @@ public sealed class HomeTab : ITabComponent
             ImGui.EndDisabled();
         }
 
-        var canBatch = _materiaFeatureEnabled;
+        var canBatch = _configuration.MateriaFeatureEnabled;
         if (!canBatch)
         {
             ImGui.BeginDisabled();
@@ -244,6 +250,14 @@ public sealed class HomeTab : ITabComponent
                 _materiaRetrievalBatchPreview = null;
             }
 
+            return;
+        }
+
+        if (!dialogOpen || !_configuration.MateriaFeatureEnabled || !_snapshot.IsLoggedIn)
+        {
+            _materiaRetrievalBatchPreview = null;
+            ImGui.CloseCurrentPopup();
+            ImGui.EndPopup();
             return;
         }
 
@@ -330,7 +344,7 @@ public sealed class HomeTab : ITabComponent
             return;
         }
 
-        var disabled = !_desynthFeatureEnabled;
+        var disabled = !_configuration.DesynthFeatureEnabled;
         if (disabled)
         {
             ImGui.Text("現在は無効中です。");
@@ -348,7 +362,7 @@ public sealed class HomeTab : ITabComponent
         }
 
         var isProcessing = _desynthService.IsProcessing;
-        var canStart = _desynthFeatureEnabled
+        var canStart = _configuration.DesynthFeatureEnabled
             && !isProcessing
             && _snapshot.IsLoggedIn
             && _snapshot.EffectiveDesynthQuantity > 0;
@@ -415,10 +429,20 @@ public sealed class HomeTab : ITabComponent
         var dialogOpen = true;
         if (!ImGui.BeginPopupModal("分解確認", ref dialogOpen, ImGuiWindowFlags.AlwaysAutoResize))
         {
+            if (!dialogOpen || !ImGui.IsPopupOpen("分解確認")) _desynthConfirmData = null;
             return;
         }
 
         var data = _desynthConfirmData;
+        if (!dialogOpen || !_configuration.DesynthFeatureEnabled || !_snapshot.IsLoggedIn
+            || data.Options.PreviewVersion != _desynthService.PreviewVersion)
+        {
+            _desynthConfirmData = null;
+            ImGui.CloseCurrentPopup();
+            ImGui.EndPopup();
+            return;
+        }
+
         ImGui.Text("分解を開始しますか？");
         ImGui.Separator();
         ImGui.Text($"対象件数: {data.EffectiveDesynthQuantity}件");
@@ -436,7 +460,7 @@ public sealed class HomeTab : ITabComponent
         }
 
         ImGui.Spacing();
-        ImGui.Text("上位10件 (IL順)");
+        ImGui.Text("先頭10枠（実行順）");
         foreach (var item in data.PreviewItems)
         {
             DrawPreviewItem(item, data.HighLevelThreshold >= 0 && item.ItemLevel >= data.HighLevelThreshold);
@@ -444,19 +468,21 @@ public sealed class HomeTab : ITabComponent
 
         if (data.OtherItemCount > 0)
         {
-            ImGui.Text($"他 {data.OtherItemCount} 件");
+            ImGui.Text($"ほか {data.OtherItemCount} 枠");
         }
 
         ImGui.Separator();
         if (ImGui.Button("実行"))
         {
-            _ = StartDesynthAsync();
+            _desynthConfirmData = null;
+            _ = StartDesynthAsync(data.Options);
             ImGui.CloseCurrentPopup();
         }
 
         ImGui.SameLine();
         if (ImGui.Button("キャンセル"))
         {
+            _desynthConfirmData = null;
             ImGui.CloseCurrentPopup();
         }
 
@@ -478,7 +504,7 @@ public sealed class HomeTab : ITabComponent
 
     private string GetMateriaStatusText()
     {
-        if (!_materiaFeatureEnabled)
+        if (!_configuration.MateriaFeatureEnabled)
         {
             return "無効中";
         }
@@ -503,7 +529,7 @@ public sealed class HomeTab : ITabComponent
 
     private string GetDesynthStatusText()
     {
-        if (!_desynthFeatureEnabled)
+        if (!_configuration.DesynthFeatureEnabled)
         {
             return "無効中";
         }
@@ -574,18 +600,31 @@ public sealed class HomeTab : ITabComponent
             .ThenBy(item => item.Slot)
             .ToList();
 
-        var previewItems = ordered.Take(PreviewLimit).ToList();
-        var otherCount = Math.Max(0, ordered.Count - previewItems.Count);
+        var remaining = _snapshot.EffectiveDesynthQuantity;
+        var targets = new List<DesynthTarget>();
+        foreach (var item in ordered)
+        {
+            if (remaining == 0) break;
+            var quantity = Math.Min(item.Quantity, remaining);
+            targets.Add(new DesynthTarget(item, quantity));
+            remaining -= quantity;
+        }
+
+        var previewItems = targets.Take(PreviewLimit)
+            .Select(target => target.Item with { Quantity = target.Quantity })
+            .ToArray();
+        var otherCount = targets.Count - previewItems.Length;
 
         var threshold = -1;
         var highLevelCount = 0;
         if (_configuration.DesynthWarningEnabled)
         {
             threshold = Math.Max(0, _snapshot.MaxItemLevel - _configuration.DesynthWarningThreshold);
-            highLevelCount = ordered.Count(item => item.ItemLevel >= threshold);
+            highLevelCount = targets.Where(target => target.Item.ItemLevel >= threshold).Sum(target => target.Quantity);
         }
 
         _desynthConfirmData = new DesynthConfirmData(
+            new DesynthOptions(_desynthService.PreviewVersion, targets.ToArray()),
             _snapshot.Request,
             _snapshot.EffectiveDesynthQuantity,
             _snapshot.DesynthableQuantity,
@@ -596,26 +635,21 @@ public sealed class HomeTab : ITabComponent
         return true;
     }
 
-    private async Task StartDesynthAsync()
+    private async Task StartDesynthAsync(DesynthOptions options)
     {
-        var options = new DesynthOptions(
-            _configuration.DesynthMinLevel,
-            _configuration.DesynthMaxLevel,
-            _configuration.DesynthTargetMode,
-            _configuration.DesynthTargetCount);
-
         var result = await _desynthService.StartDesynthAsync(options);
-        _lastResultMessage = $"分解結果: 成功 {result.ProcessedCount} / スキップ {result.SkippedCount}";
+        var message = $"分解結果: 成功 {result.ProcessedCount} / スキップ {result.SkippedCount}";
         if (result.Errors.Count > 0)
         {
-            _lastResultMessage += $" / エラー {result.Errors.Count}";
+            message += $" / エラー {result.Errors.Count}件（{result.Errors[0]}）";
         }
 
+        _lastResultMessage = message;
         _inventoryCacheService.MarkDirty();
-        _refreshRequested = true;
     }
 
     private sealed record DesynthConfirmData(
+        DesynthOptions Options,
         DesynthPreviewRequest Request,
         int EffectiveDesynthQuantity,
         int DesynthableQuantity,
