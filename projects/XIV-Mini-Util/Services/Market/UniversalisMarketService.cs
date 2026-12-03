@@ -20,6 +20,8 @@ public sealed class UniversalisMarketService : IDisposable
 
     private readonly IDataManager _dataManager;
     private readonly IObjectTable _objectTable;
+    private readonly IClientState _clientState;
+    private readonly IFramework _framework;
     private readonly IChatGui _chatGui;
     private readonly IPluginLog _pluginLog;
     private readonly Configuration _configuration;
@@ -29,17 +31,26 @@ public sealed class UniversalisMarketService : IDisposable
     private readonly Dictionary<string, CachedResult> _resultCache = new(StringComparer.Ordinal);
     private readonly object _cacheLock = new();
 
-    private IReadOnlyList<UniversalisDataCenter>? _dataCenters;
+    private readonly CancellationToken _disposeToken;
+    private volatile IReadOnlyList<UniversalisDataCenter>? _dataCenters;
+    private int _session;
 
     public UniversalisMarketService(
         IDataManager dataManager,
         IObjectTable objectTable,
+        IClientState clientState,
+        IFramework framework,
         IChatGui chatGui,
         IPluginLog pluginLog,
         Configuration configuration)
     {
         _dataManager = dataManager;
         _objectTable = objectTable;
+        _clientState = clientState;
+        _framework = framework;
+        _disposeToken = _disposeCts.Token;
+        _clientState.Login += OnSessionChanged;
+        _clientState.Logout += OnLogout;
         _chatGui = chatGui;
         _pluginLog = pluginLog;
         _configuration = configuration;
@@ -53,11 +64,21 @@ public sealed class UniversalisMarketService : IDisposable
 
     public void CheckLowestPrice(uint itemId, UniversalisItemQuality quality)
     {
-        _ = RunLowestPriceCheckAsync(itemId, quality);
+        var player = _objectTable.LocalPlayer;
+        if (!_clientState.IsLoggedIn || player == null || _disposeToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        _ = RunLowestPriceCheckAsync(itemId, quality, player.CurrentWorld.RowId, player.HomeWorld.RowId,
+            Volatile.Read(ref _session), _configuration.UniversalisSearchRegionWide,
+            _configuration.UniversalisShowTopThreeListings ? 3 : 1);
     }
 
     public void Dispose()
     {
+        _clientState.Login -= OnSessionChanged;
+        _clientState.Logout -= OnLogout;
         _disposeCts.Cancel();
         _disposeCts.Dispose();
         _httpClient.Dispose();
@@ -68,91 +89,114 @@ public sealed class UniversalisMarketService : IDisposable
         }
     }
 
-    private async Task RunLowestPriceCheckAsync(uint itemId, UniversalisItemQuality quality)
+    private void OnSessionChanged() => Interlocked.Increment(ref _session);
+
+    private void OnLogout(int type, int code) => OnSessionChanged();
+
+    private async Task RunLowestPriceCheckAsync(uint itemId, UniversalisItemQuality quality,
+        uint currentWorldId, uint homeWorldId, int session, bool regionWide, int listingLimit)
     {
-        string? requestKey = null;
+        string? registeredKey = null;
+        void ReportError(string message) => PostForSession(session, () => PostError(message));
         try
         {
             if (itemId == 0)
             {
-                PostError("アイテムIDが取得できませんでした。");
+                ReportError("アイテムIDが取得できませんでした。");
                 return;
             }
 
             var itemName = GetItemName(itemId);
-            var scope = await ResolveCurrentMarketScopeAsync(_disposeCts.Token).ConfigureAwait(false);
+            var scope = await ResolveCurrentMarketScopeAsync(currentWorldId, homeWorldId, regionWide, _disposeToken).ConfigureAwait(false);
             if (scope == null)
             {
-                PostError("現在DCを判定できませんでした。");
+                ReportError("現在DCを判定できませんでした。");
                 return;
             }
 
-            var listingLimit = _configuration.UniversalisShowTopThreeListings ? 3 : 1;
-            requestKey = $"{scope.TargetName}:{itemId}:{quality}:{listingLimit}";
+            var requestKey = $"{scope.TargetName}:{itemId}:{quality}:{listingLimit}";
             if (TryGetCachedResult(requestKey, out var cachedResult))
             {
-                PostResult(itemName, cachedResult, fromCache: true);
+                PostForSession(session, () => PostResult(itemName, cachedResult, fromCache: true));
                 return;
             }
 
-            if (!_runningRequests.TryAdd(requestKey, 0))
+            var sessionKey = $"{session}:{requestKey}";
+            if (!_runningRequests.TryAdd(sessionKey, 0))
             {
-                PostError($"{itemName} は検索中です。");
+                ReportError($"{itemName} は検索中です。");
                 return;
             }
 
-            using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+            registeredKey = sessionKey;
+            using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeToken);
             requestCts.CancelAfter(RequestTimeout);
-            var marketData = await FetchMarketDataAsync(scope.TargetName, itemId, requestCts.Token).ConfigureAwait(false);
+            var marketData = await FetchMarketDataAsync(scope.TargetName, itemId, quality, requestCts.Token).ConfigureAwait(false);
             var result = BuildLowestPriceResult(marketData, quality, listingLimit, scope.DisplayName);
             if (result == null)
             {
-                PostError($"{itemName} ({FormatQuality(quality)}) の出品が見つかりませんでした。");
+                ReportError($"{itemName} ({FormatQuality(quality)}) の出品が見つかりませんでした。");
                 return;
             }
 
             SetCachedResult(requestKey, result);
-            PostResult(itemName, result, fromCache: false);
+            PostForSession(session, () => PostResult(itemName, result, fromCache: false));
         }
-        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        catch (OperationCanceledException) when (_disposeToken.IsCancellationRequested)
         {
             _pluginLog.Debug("Universalis price check was canceled during dispose.");
         }
         catch (OperationCanceledException ex)
         {
             _pluginLog.Warning(ex, "Universalis price check timed out.");
-            PostError("Universalis の価格取得がタイムアウトしました。");
+            ReportError("Universalis の価格取得がタイムアウトしました。");
         }
         catch (HttpRequestException ex)
         {
             _pluginLog.Warning(ex, "Universalis price check failed.");
-            PostError("Universalis の価格取得に失敗しました。");
+            ReportError("Universalis の価格取得に失敗しました。");
         }
         catch (JsonException ex)
         {
             _pluginLog.Warning(ex, "Universalis response parsing failed.");
-            PostError("Universalis の応答を読み取れませんでした。");
+            ReportError("Universalis の応答を読み取れませんでした。");
         }
         catch (Exception ex)
         {
             _pluginLog.Warning(ex, "Unexpected Universalis price check error.");
-            PostError("Universalis の価格確認中にエラーが発生しました。");
+            ReportError("Universalis の価格確認中にエラーが発生しました。");
         }
         finally
         {
-            if (requestKey != null)
+            if (registeredKey != null)
             {
-                _runningRequests.TryRemove(requestKey, out _);
+                _runningRequests.TryRemove(registeredKey, out _);
             }
         }
     }
 
-    private async Task<MarketScope?> ResolveCurrentMarketScopeAsync(CancellationToken cancellationToken)
+    private void PostForSession(int session, System.Action post)
     {
-        var currentWorldId = _objectTable.LocalPlayer?.CurrentWorld.RowId ?? 0;
+        if (_disposeToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        _ = _framework.RunOnFrameworkThread(() =>
+        {
+            if (!_disposeToken.IsCancellationRequested && _clientState.IsLoggedIn && Volatile.Read(ref _session) == session)
+            {
+                post();
+            }
+        });
+    }
+
+    private async Task<MarketScope?> ResolveCurrentMarketScopeAsync(uint currentWorldId, uint homeWorldId,
+        bool regionWide, CancellationToken cancellationToken)
+    {
         if (currentWorldId != 0)
         {
-            var currentScope = await FindMarketScopeAsync(currentWorldId, cancellationToken).ConfigureAwait(false);
+            var currentScope = await FindMarketScopeAsync(currentWorldId, regionWide, cancellationToken).ConfigureAwait(false);
             if (currentScope != null)
             {
                 _pluginLog.Debug($"Universalis scope resolved from CurrentWorld: {currentWorldId} -> {currentScope.DisplayName}");
@@ -160,10 +204,9 @@ public sealed class UniversalisMarketService : IDisposable
             }
         }
 
-        var homeWorldId = _objectTable.LocalPlayer?.HomeWorld.RowId ?? 0;
         if (homeWorldId != 0)
         {
-            var homeScope = await FindMarketScopeAsync(homeWorldId, cancellationToken).ConfigureAwait(false);
+            var homeScope = await FindMarketScopeAsync(homeWorldId, regionWide, cancellationToken).ConfigureAwait(false);
             if (homeScope != null)
             {
                 _pluginLog.Warning($"Universalis scope resolved from HomeWorld fallback: {homeWorldId} -> {homeScope.DisplayName}");
@@ -175,7 +218,7 @@ public sealed class UniversalisMarketService : IDisposable
         return null;
     }
 
-    private async Task<MarketScope?> FindMarketScopeAsync(uint worldId, CancellationToken cancellationToken)
+    private async Task<MarketScope?> FindMarketScopeAsync(uint worldId, bool regionWide, CancellationToken cancellationToken)
     {
         var dataCenters = await GetDataCentersAsync(cancellationToken).ConfigureAwait(false);
         var dataCenter = dataCenters.FirstOrDefault(dc => dc.Worlds.Contains(worldId));
@@ -184,7 +227,7 @@ public sealed class UniversalisMarketService : IDisposable
             return null;
         }
 
-        if (_configuration.UniversalisSearchRegionWide && !string.IsNullOrWhiteSpace(dataCenter.Region))
+        if (regionWide && !string.IsNullOrWhiteSpace(dataCenter.Region))
         {
             return new MarketScope(dataCenter.Region, $"{dataCenter.Region}全体");
         }
@@ -206,9 +249,10 @@ public sealed class UniversalisMarketService : IDisposable
         return dataCenters;
     }
 
-    private async Task<UniversalisMarketData> FetchMarketDataAsync(string worldDcOrRegionName, uint itemId, CancellationToken cancellationToken)
+    private async Task<UniversalisMarketData> FetchMarketDataAsync(string worldDcOrRegionName, uint itemId, UniversalisItemQuality quality, CancellationToken cancellationToken)
     {
-        var path = $"{Uri.EscapeDataString(worldDcOrRegionName)}/{itemId}?listings=40&entries=20";
+        var hq = quality == UniversalisItemQuality.HighQuality ? "true" : "false";
+        var path = $"{Uri.EscapeDataString(worldDcOrRegionName)}/{itemId}?listings=40&entries=20&hq={hq}";
         await using var stream = await _httpClient.GetStreamAsync(path, cancellationToken).ConfigureAwait(false);
         return await JsonSerializer.DeserializeAsync<UniversalisMarketData>(stream, cancellationToken: cancellationToken).ConfigureAwait(false)
             ?? throw new JsonException($"Universalis market response was empty for item {itemId}.");

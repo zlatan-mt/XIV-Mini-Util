@@ -13,4 +13,7 @@ public sealed record InventoryItemInfo(
     InventoryType Container,
     int Slot,
     bool CanExtractMateria,
-    bool CanDesynth);
+    bool CanDesynth)
+{
+    public InventoryItem.ItemFlags Flags { get; init; }
+}

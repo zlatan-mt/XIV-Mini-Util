@@ -15,44 +15,50 @@ public sealed unsafe partial class CharaSelectService
 {
     private void InitializeHooks()
     {
+        InitializeHook(ref _updateCharaSelectDisplayHook, () =>
+            _gameInteropProvider.HookFromAddress<AgentLobby.Delegates.UpdateCharaSelectDisplay>(
+                AgentLobby.MemberFunctionPointers.UpdateCharaSelectDisplay, UpdateCharaSelectDisplayDetour),
+            nameof(UpdateCharaSelectDisplayDetour), enable: true);
+        InitializeHook(ref _executeEmoteHook, () =>
+            _gameInteropProvider.HookFromAddress<EmoteManager.Delegates.ExecuteEmote>(
+                EmoteManager.MemberFunctionPointers.ExecuteEmote, ExecuteEmoteDetour),
+            nameof(ExecuteEmoteDetour), enable: true);
+        InitializeHook(ref _openLoginWaitDialogHook, () =>
+            _gameInteropProvider.HookFromAddress<AgentLobby.Delegates.OpenLoginWaitDialog>(
+                AgentLobby.MemberFunctionPointers.OpenLoginWaitDialog, OpenLoginWaitDialogDetour),
+            nameof(OpenLoginWaitDialogDetour), enable: false);
+    }
+
+    private void InitializeHook<T>(ref Hook<T>? hook, Func<Hook<T>> createHook, string name, bool enable)
+        where T : Delegate
+    {
         try
         {
-            _updateCharaSelectDisplayHook = _gameInteropProvider.HookFromAddress<AgentLobby.Delegates.UpdateCharaSelectDisplay>(
-                AgentLobby.MemberFunctionPointers.UpdateCharaSelectDisplay,
-                UpdateCharaSelectDisplayDetour);
-            _executeEmoteHook = _gameInteropProvider.HookFromAddress<EmoteManager.Delegates.ExecuteEmote>(
-                EmoteManager.MemberFunctionPointers.ExecuteEmote,
-                ExecuteEmoteDetour);
-            _openLoginWaitDialogHook = _gameInteropProvider.HookFromAddress<AgentLobby.Delegates.OpenLoginWaitDialog>(
-                AgentLobby.MemberFunctionPointers.OpenLoginWaitDialog,
-                OpenLoginWaitDialogDetour);
-            _updateCharaSelectDisplayHook.Enable();
-            _executeEmoteHook.Enable();
+            hook = createHook();
+            if (enable)
+                hook.Enable();
         }
         catch (Exception ex)
         {
-            _log.Error(ex, "Failed to initialize CharaSelect hooks.");
-            RecordDevEvent("hook-initialization-error");
-            DisposeHook(_openLoginWaitDialogHook);
-            DisposeHook(_executeEmoteHook);
-            DisposeHook(_updateCharaSelectDisplayHook);
-            _openLoginWaitDialogHook = null;
-            _executeEmoteHook = null;
-            _updateCharaSelectDisplayHook = null;
-            _configuration.CharaSelectEmoteEnabled = false;
-            _configuration.Save();
+            DisposeHook(hook);
+            hook = null;
+            _log.Error(ex, "Failed to initialize CharaSelect hook {Hook}.", name);
+            RecordDevEvent($"hook-initialization-error {name}");
         }
     }
 
     private bool UpdateCharaSelectDisplayDetour(AgentLobby* agent, sbyte index, bool a2)
     {
-        if (_clientState.IsLoggedIn || agent == null || agent->IsLoggedIn)
+        if (_disposed || (!_configuration.CharaSelectEmoteEnabled
+                && _titleBackgroundTerritory == null && SelectedCharacterChanged == null)
+            || _clientState.IsLoggedIn || agent == null || agent->IsLoggedIn)
             return _updateCharaSelectDisplayHook?.Original(agent, index, a2) ?? false;
 
         var result = false;
         // TitleEdit と同じく Original 前後の pointer 変化だけをこの bounded detour 内で比較する。
         // pointer 自体は runtime state へ保存しない。
-        var actorBeforeOriginal = CharaSelectCharacterList.GetCurrentCharacter();
+        var observeSelection = SelectedCharacterChanged != null;
+        var actorBeforeOriginal = observeSelection ? CharaSelectCharacterList.GetCurrentCharacter() : null;
         (short World, int Index, ulong ContentId, ushort Territory)? patchedEntry = null;
         try
         {
@@ -80,7 +86,8 @@ public sealed unsafe partial class CharaSelectService
 
         try
         {
-            UpdateCurrentEntry(agent, index);
+            if (_configuration.CharaSelectEmoteEnabled)
+                UpdateCurrentEntry(agent, index);
         }
         catch (Exception ex)
         {
@@ -90,10 +97,13 @@ public sealed unsafe partial class CharaSelectService
 
         // 既存 detour を selected-character-change イベントとして再利用する（新 hook を足さない）。
         // Original 実行後・_currentEntry 更新後に評価する。
-        var actorAfterOriginal = CharaSelectCharacterList.GetCurrentCharacter();
-        NotifySelectedCharacterObserved(
-            index,
-            actorRecreated: actorAfterOriginal != null && actorBeforeOriginal != actorAfterOriginal);
+        if (SelectedCharacterChanged != null)
+        {
+            var actorAfterOriginal = CharaSelectCharacterList.GetCurrentCharacter();
+            NotifySelectedCharacterObserved(
+                index,
+                actorRecreated: actorAfterOriginal != null && actorBeforeOriginal != actorAfterOriginal);
+        }
 
         return result;
     }
@@ -124,7 +134,8 @@ public sealed unsafe partial class CharaSelectService
 
         try
         {
-            if (result && _isRecordingEmote && _clientState.IsLoggedIn)
+            ValidateRecordingCharacter();
+            if (result && _isRecordingEmote)
             {
                 SaveLoggedInVoiceId();
                 SaveExecutedEmote(emoteId);
@@ -161,14 +172,20 @@ public sealed unsafe partial class CharaSelectService
             return;
         }
 
+        ValidateRecordingCharacter();
         if (_clientState.IsLoggedIn)
         {
             ClearCharaSelectPointers();
-            TryUpdateLastDataCenterName();
+            if (_configuration.CharaSelectShowLastDataCenterNameEnabled)
+                TryUpdateLastDataCenterName();
             return;
         }
 
-        ProcessDelayedReplay();
+        if (_delayedReplayFrames > 0)
+            ProcessDelayedReplay();
+
+        if (!_configuration.CharaSelectEmoteEnabled && SelectedCharacterChanged == null)
+            return;
 
         _frameworkPollFrame = (_frameworkPollFrame + 1) % 10;
         if (_frameworkPollFrame != 0)
@@ -192,8 +209,10 @@ public sealed unsafe partial class CharaSelectService
             var normalizedIndex = CharaSelectSelectedCharacterIdentityLogic.NormalizeSelectedIndex(index);
             if (normalizedIndex >= 0)
             {
-                UpdateCurrentEntry(agent, (sbyte)normalizedIndex, scheduleDelayedReplay: true);
-                NotifySelectedCharacterObserved((sbyte)normalizedIndex);
+                if (_configuration.CharaSelectEmoteEnabled)
+                    UpdateCurrentEntry(agent, (sbyte)normalizedIndex, scheduleDelayedReplay: true);
+                if (SelectedCharacterChanged != null)
+                    NotifySelectedCharacterObserved((sbyte)normalizedIndex);
             }
         }
         catch (Exception ex)
@@ -201,6 +220,15 @@ public sealed unsafe partial class CharaSelectService
             _log.Warning(ex, "Failed to poll CharaSelect character state.");
             RecordDevEvent("character-poll-error");
         }
+    }
+
+    private void OnLogout(int type, int code) => StopRecordingEmote();
+
+    private void ValidateRecordingCharacter()
+    {
+        if (_isRecordingEmote && (!_configuration.CharaSelectEmoteEnabled
+            || !_clientState.IsLoggedIn || _playerState.ContentId != _recordingContentId))
+            StopRecordingEmote();
     }
 
     private void DisposeHook<T>(Hook<T>? hook)

@@ -7,7 +7,6 @@ using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using Lumina.Excel.Sheets;
-using System.Reflection;
 using XivMiniUtil.Services.Market;
 
 namespace XivMiniUtil.Services.Shop;
@@ -42,7 +41,7 @@ public sealed class ContextMenuService : IDisposable
         _shopDataCache = shopDataCache;
         _universalisMarketService = universalisMarketService;
         _pluginLog = pluginLog;
-        _colorantItemResolver = new ColorantItemResolver(gameGui, shopDataCache, pluginLog);
+        _colorantItemResolver = new ColorantItemResolver(gameGui, shopDataCache);
 
         _contextMenu.OnMenuOpened += OnMenuOpened;
     }
@@ -54,22 +53,7 @@ public sealed class ContextMenuService : IDisposable
 
     private void OnMenuOpened(IMenuOpenedArgs args)
     {
-        // 調査用：染色画面のコンテキスト情報を確認する
-        var currentAddon = args.AddonName ?? string.Empty;
-        if (currentAddon.Contains("Dye", StringComparison.OrdinalIgnoreCase) || currentAddon.Contains("Colorant", StringComparison.OrdinalIgnoreCase))
-        {
-            var targetType = args.Target?.GetType().Name ?? "null";
-            var hovered = _gameGui.HoveredItem;
-            _pluginLog.Information($"[ContextMenuDebug] Addon={currentAddon}, Target={targetType}, HoveredItem={hovered}");
-        }
-
         var addonName = args.AddonName ?? string.Empty;
-        if (addonName == "ColorantColoring")
-        {
-            // 右クリックごとに差分状態を初期化し、前回の差分が次回に持ち越されないようにする。
-            _colorantItemResolver.ResetNumericDiff();
-        }
-
         if (args.Target == null || !TryGetItemContext(args.Target, addonName, out var itemContext))
         {
             return;
@@ -86,7 +70,7 @@ public sealed class ContextMenuService : IDisposable
         var menuItem = new MenuItem
         {
             Name = new SeStringBuilder().AddText(label).Build(),
-            OnClicked = OnSearchClicked,
+            OnClicked = _ => { if (isReady && hasData) _shopSearchService.Search(itemId); },
             PrefixChar = 'M', // M for Mini-Util
         };
 
@@ -96,7 +80,10 @@ public sealed class ContextMenuService : IDisposable
         var universalisMenuItem = new MenuItem
         {
             Name = new SeStringBuilder().AddText(BuildUniversalisMenuLabel(isMarketable, itemContext.Quality)).Build(),
-            OnClicked = OnUniversalisSearchClicked,
+            OnClicked = _ =>
+            {
+                if (isMarketable) _universalisMarketService.CheckLowestPrice(itemId, itemContext.Quality);
+            },
             PrefixChar = 'U',
         };
 
@@ -104,74 +91,17 @@ public sealed class ContextMenuService : IDisposable
         args.AddMenuItem(universalisMenuItem);
     }
 
-    private void OnSearchClicked(IMenuItemClickedArgs args)
-    {
-        var addonName = args.AddonName ?? string.Empty;
-        if (args.Target == null || !TryGetItemContext(args.Target, addonName, out var itemContext))
-        {
-            _pluginLog.Warning("販売場所検索の対象アイテムが取得できませんでした。");
-            return;
-        }
-
-        var itemId = itemContext.ItemId;
-        if (!_shopDataCache.IsInitialized)
-        {
-            _shopSearchService.Search(itemId);
-            return;
-        }
-
-        _shopSearchService.Search(itemId);
-    }
-
-    private void OnUniversalisSearchClicked(IMenuItemClickedArgs args)
-    {
-        var addonName = args.AddonName ?? string.Empty;
-        if (args.Target == null || !TryGetItemContext(args.Target, addonName, out var itemContext))
-        {
-            _pluginLog.Warning("Universalis検索の対象アイテムが取得できませんでした。");
-            return;
-        }
-
-        var itemId = itemContext.ItemId;
-        if (!IsMarketableItem(itemId))
-        {
-            _pluginLog.Information($"Universalis検索対象外アイテム: {itemId}");
-            return;
-        }
-
-        _universalisMarketService.CheckLowestPrice(itemId, itemContext.Quality);
-    }
-
-    private bool TryGetItemId(object target, string addonName, out uint itemId)
-    {
-        if (TryGetItemContext(target, addonName, out var itemContext))
-        {
-            itemId = itemContext.ItemId;
-            return true;
-        }
-
-        itemId = 0;
-        return false;
-    }
-
     private bool TryGetItemContext(object target, string addonName, out ItemContext itemContext)
     {
-        // 染色画面はAddonのAtkValuesからItemIdを取得する
-        if (addonName == "ColorantColoring")
-        {
-            var colorantItemId = _colorantItemResolver.TryGetItemIdFromAddon();
-            if (colorantItemId != 0)
-            {
-                itemContext = CreateItemContext(colorantItemId);
-                _pluginLog.Information($"ColorantAddon経由でItemId取得: {itemContext.ItemId}");
-                return true;
-            }
-        }
-
-        // インベントリアイテム
-        if (target is MenuTargetInventory inventoryTarget && inventoryTarget.TargetItem is { } inventoryItem)
+        if (target is MenuTargetInventory inventoryTarget && inventoryTarget.TargetItem is { ItemId: not 0 } inventoryItem)
         {
             itemContext = CreateItemContext(inventoryItem.ItemId);
+            return itemContext.ItemId != 0;
+        }
+
+        if (addonName == "ColorantColoring")
+        {
+            itemContext = CreateItemContext(_colorantItemResolver.TryGetItemIdFromAddon());
             return itemContext.ItemId != 0;
         }
 
@@ -180,7 +110,6 @@ public sealed class ContextMenuService : IDisposable
         if (agentItemId != 0)
         {
             itemContext = CreateItemContext(agentItemId);
-            _pluginLog.Information($"Agent経由でItemId取得: {itemContext.ItemId} (Addon: {addonName}, Quality: {itemContext.Quality})");
             return true;
         }
 
@@ -192,32 +121,13 @@ public sealed class ContextMenuService : IDisposable
             if (hoveredItemContext.ItemId != 0)
             {
                 itemContext = hoveredItemContext;
-                _pluginLog.Information($"HoveredItem経由でItemId取得: {itemContext.ItemId} (Quality: {itemContext.Quality})");
                 return true;
             }
         }
 
-        // チャットリンク等の一般的なコンテキストメニュー（デバッグ用）
+        // チャットリンク等の一般的なコンテキストメニュー
         if (target is MenuTargetDefault defaultTarget)
         {
-            // デバッグ: MenuTargetDefaultのプロパティを出力
-            var props = defaultTarget.GetType().GetProperties()
-                .Where(p => p.GetIndexParameters().Length == 0)
-                .Select(p =>
-                {
-                    try
-                    {
-                        var val = p.GetValue(defaultTarget);
-                        return $"{p.Name}={val}";
-                    }
-                    catch
-                    {
-                        return $"{p.Name}=<error>";
-                    }
-                })
-                .ToArray();
-            _pluginLog.Information($"MenuTargetDefault: {string.Join(", ", props)}");
-
             // TargetItemIdから直接取得
             if (TryGetProperty(defaultTarget, "TargetItemId", out var targetItemId) && targetItemId is uint chatItemId && chatItemId != 0)
             {
@@ -295,9 +205,6 @@ public sealed class ContextMenuService : IDisposable
                     {
                         itemId = (uint)agentContext->UpdateCheckerParam;
                     }
-                    break;
-                case "ColorantColoring":
-                    itemId = _colorantItemResolver.TryGetItemIdFromAgent();
                     break;
             }
 

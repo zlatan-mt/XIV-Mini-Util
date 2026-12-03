@@ -45,15 +45,13 @@ public sealed class MainWindow : Window, IDisposable
         DiscordService discordService,
         DutyReadyNotificationService dutyReadyNotificationService,
         CharaSelectService charaSelectService,
-        TitleScreenBackgroundService titleScreenBackgroundService,
-        bool materiaFeatureEnabled,
-        bool desynthFeatureEnabled)
+        TitleScreenBackgroundService titleScreenBackgroundService)
         : base("XIV Mini Util")
     {
-        _homeTab = new HomeTab(configuration, materiaService, materiaRetrievalService, desynthService, inventoryCacheService, materiaFeatureEnabled, desynthFeatureEnabled);
+        _homeTab = new HomeTab(configuration, materiaService, materiaRetrievalService, desynthService, inventoryCacheService);
         _searchTab = new SearchTab(shopDataCache, shopSearchService);
         _submarineTab = new SubmarineTab(configuration, submarineDataStorage);
-        _settingsTab = new SettingsTab(configuration, devDiagnostics, configDirectory, shopDataCache, discordService, dutyReadyNotificationService, charaSelectService, titleScreenBackgroundService, desynthFeatureEnabled);
+        _settingsTab = new SettingsTab(configuration, devDiagnostics, configDirectory, shopDataCache, discordService, dutyReadyNotificationService, charaSelectService, titleScreenBackgroundService, materiaService, materiaRetrievalService, desynthService);
 
         SizeConstraints = new WindowSizeConstraints
         {

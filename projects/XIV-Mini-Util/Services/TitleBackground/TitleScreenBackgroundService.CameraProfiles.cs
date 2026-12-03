@@ -109,6 +109,21 @@ public sealed unsafe partial class TitleScreenBackgroundService
     internal bool IsCharaSelectViewCaptureAvailable()
         => _scene is { } scene && CanWriteScene(scene);
 
+    internal bool HasSavedCharaSelectView()
+        => _configuration.TitleBackgroundCharaSelectViewEnabled
+            || _configuration.TitleBackgroundCharaSelectViewPoseCaptured
+            || _configuration.TitleBackgroundCharaSelectFacingCalibrationCaptured;
+
+    internal void ResetSavedCharaSelectView()
+    {
+        _configuration.ResetSavedCharaSelectView();
+        ResetCamera();
+        if (_scene.HasValue)
+            _reloadRequested = true;
+        _configuration.Save();
+        RecordDevEvent("view-reset");
+    }
+
     public bool TryCaptureCharaSelectViewFromCurrentCamera(out string status)
     {
         if (_scene is not { } scene || !CanWriteScene(scene))

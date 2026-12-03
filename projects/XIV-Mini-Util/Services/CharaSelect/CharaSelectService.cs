@@ -40,8 +40,10 @@ public sealed unsafe partial class CharaSelectService : IDisposable
     private Hook<AgentLobby.Delegates.OpenLoginWaitDialog>? _openLoginWaitDialogHook;
     private CharaSelectCharacterState? _currentEntry;
     private readonly CharaSelectReplayTracker _replayTracker = new();
+    private CharaSelectActorIdentityKey _emoteActorKey;
     private bool _disposed;
     private bool _isRecordingEmote;
+    private ulong _recordingContentId;
     private int _frameworkPollFrame;
     private int _delayedReplayFrames;
     private ulong _delayedReplayContentId;
@@ -73,6 +75,7 @@ public sealed unsafe partial class CharaSelectService : IDisposable
 
         InitializeHooks();
         _framework.Update += OnFrameworkUpdate;
+        _clientState.Logout += OnLogout;
     }
 
     public bool IsRecordingEmote => _isRecordingEmote;
@@ -96,17 +99,12 @@ public sealed unsafe partial class CharaSelectService : IDisposable
     public void SetEmoteEnabled(bool enabled)
     {
         _configuration.CharaSelectEmoteEnabled = enabled;
-        _configuration.Save();
-
         if (!enabled)
-        {
-            StopRecordingEmote();
-            ResetEmoteMode();
-            ClearReplayState();
-            return;
-        }
+            SyncFromConfiguration();
 
-        ReplaySelectedEmote();
+        _configuration.Save();
+        if (enabled)
+            ReplaySelectedEmote();
     }
 
     public void SyncFromConfiguration()
@@ -114,9 +112,10 @@ public sealed unsafe partial class CharaSelectService : IDisposable
         if (!_configuration.CharaSelectEmoteEnabled)
         {
             StopRecordingEmote();
-            ResetEmoteMode();
+            ClearReplayState();
+            _currentEntry = null;
+            _emoteActorKey = default;
         }
-
     }
 
     internal void SetLoginWaitDialogObserver(Action<uint>? observer)
@@ -137,11 +136,17 @@ public sealed unsafe partial class CharaSelectService : IDisposable
     }
 
     internal void SetTitleBackgroundTerritoryResolver(Func<ushort>? resolveTerritory)
-        => _titleBackgroundTerritory = resolveTerritory;
+    {
+        _titleBackgroundTerritory = resolveTerritory;
+        ClearSelectedCharacterIdentityState();
+    }
 
     internal IEnumerable<(string Key, string Value)> GetDevState()
     {
         yield return ("CharaSelect.EmoteEnabled", _configuration.CharaSelectEmoteEnabled.ToString());
+        yield return ("CharaSelect.DisplayHook", (_updateCharaSelectDisplayHook != null).ToString());
+        yield return ("CharaSelect.EmoteHook", (_executeEmoteHook != null).ToString());
+        yield return ("CharaSelect.LoginWaitHook", (_openLoginWaitDialogHook != null).ToString());
         yield return ("CharaSelect.Recording", _isRecordingEmote.ToString());
         yield return ("CharaSelect.SelectedEmote", CurrentSelectedEmoteId?.ToString() ?? "none");
         yield return ("CharaSelect.ReplayPending", (_delayedReplayFrames > 0).ToString());
@@ -155,12 +160,17 @@ public sealed unsafe partial class CharaSelectService : IDisposable
 
     public void StartRecordingEmote()
     {
-        _isRecordingEmote = true;
+        if (!_configuration.CharaSelectEmoteEnabled || !_clientState.IsLoggedIn)
+            return;
+
+        _recordingContentId = _playerState.ContentId;
+        _isRecordingEmote = _recordingContentId != 0;
     }
 
     public void StopRecordingEmote()
     {
         _isRecordingEmote = false;
+        _recordingContentId = 0;
     }
 
     public void ClearSelectedEmote()
@@ -181,7 +191,8 @@ public sealed unsafe partial class CharaSelectService : IDisposable
             _configuration.Save();
         }
 
-        ResetEmoteMode();
+        if (_configuration.CharaSelectEmoteEnabled)
+            ResetEmoteMode();
         ClearReplayState();
     }
 
@@ -298,19 +309,28 @@ public sealed unsafe partial class CharaSelectService : IDisposable
         _titleBackgroundTerritory = null;
         _loginWaitDialogObserver = null;
         StopRecordingEmote();
-        ResetEmoteMode();
-        _disposed = true;
-        ClearReplayState();
-        _currentEntry = null;
-        ClearSelectedCharacterIdentityState();
-        _framework.Update -= OnFrameworkUpdate;
-        DisposeHook(_openLoginWaitDialogHook);
-        DisposeHook(_executeEmoteHook);
-        DisposeHook(_updateCharaSelectDisplayHook);
+        try
+        {
+            if (_configuration.CharaSelectEmoteEnabled)
+                ResetEmoteMode();
+        }
+        finally
+        {
+            _disposed = true;
+            ClearCharaSelectPointers();
+            _framework.Update -= OnFrameworkUpdate;
+            _clientState.Logout -= OnLogout;
+            DisposeHook(_openLoginWaitDialogHook);
+            DisposeHook(_executeEmoteHook);
+            DisposeHook(_updateCharaSelectDisplayHook);
+        }
     }
 
     private void UpdateCurrentEntry(AgentLobby* agent, sbyte index, bool scheduleDelayedReplay = false)
     {
+        if (!_configuration.CharaSelectEmoteEnabled)
+            return;
+
         if (agent == null || index < 0)
         {
             CleanupCharaSelect();
@@ -327,8 +347,6 @@ public sealed unsafe partial class CharaSelectService : IDisposable
             return;
         }
 
-        var voiceId = ResolveCharacterVoiceId(entry);
-        CharaSelectCharacterApplier.ApplyVoice(character, voiceId);
         var isFirstEntry = _currentEntry == null;
         var sameEntry = _currentEntry?.ContentId == entry->ContentId
             && _currentEntry.Character == character;
@@ -343,6 +361,9 @@ public sealed unsafe partial class CharaSelectService : IDisposable
             return;
         }
 
+        ClearReplayState();
+        _emoteActorKey = default;
+        var voiceId = ResolveCharacterVoiceId(entry);
         _currentEntry = new CharaSelectCharacterState(
             character,
             entry->ContentId,
@@ -350,6 +371,8 @@ public sealed unsafe partial class CharaSelectService : IDisposable
             entry->ClientSelectData.CurrentClass,
             voiceId);
 
+        if (TryResolveCurrentEntryActor(_currentEntry, out var actor))
+            ApplyVoiceIfChanged((Character*)actor.CharacterAddress, voiceId);
 
         if (scheduleDelayedReplay || isFirstEntry)
         {
@@ -364,16 +387,12 @@ public sealed unsafe partial class CharaSelectService : IDisposable
     {
         ClearReplayState();
         _currentEntry = null;
+        _emoteActorKey = default;
         ClearSelectedCharacterIdentityState();
     }
 
     private void TryUpdateLastDataCenterName()
     {
-        if (!_configuration.CharaSelectShowLastDataCenterNameEnabled)
-        {
-            return;
-        }
-
         _dataCenterNamePollFrame = (_dataCenterNamePollFrame + 1) % 300;
         if (_dataCenterNamePollFrame != 0)
         {

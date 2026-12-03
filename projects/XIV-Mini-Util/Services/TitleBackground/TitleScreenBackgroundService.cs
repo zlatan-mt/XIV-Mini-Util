@@ -62,8 +62,6 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
 
         _backdropAddonLifecycle = addonLifecycle;
         LoadLoginConfirmationPrompts();
-        _charaSelectService.SelectedCharacterChanged += OnCharaSelectSelectionChanged;
-        _charaSelectService.SetTitleBackgroundTerritoryResolver(ResolveCharacterTerritory);
         _framework.Update += OnFrameworkUpdate;
         _clientState.Login += OnLogin;
         _clientState.Logout += OnLogout;
@@ -88,7 +86,7 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
 
     private ushort ResolveCharacterTerritory()
     {
-        if (!IsPreLogin() || !_hooksReady || !TryGetSelectedCandidate(out var candidate)
+        if (!_hooksReady || !IsPreLogin() || !TryGetSelectedCandidate(out var candidate)
             || !TryResolveLayer(candidate, out _)
             || (_loadingMap != GameLobbyType.CharaSelect && _updateMap != GameLobbyType.CharaSelect
                 && (!TryReadCurrentLobbyMap(out var map) || map != GameLobbyType.CharaSelect)))
@@ -138,36 +136,6 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
         _configuration.Save();
         ReloadNativeIntegration();
         RecordDevEvent("background-off");
-    }
-
-    internal void ResetSimpleTitleBackgroundSettings()
-    {
-        _configuration.TitleBackgroundCharacterSelectOverrideCandidateId = string.Empty;
-        _configuration.TitleBackgroundEnvironmentNoonEnabled = true;
-        _configuration.TitleBackgroundEnvironmentClearSkyEnabled = true;
-        _configuration.TitleBackgroundCharaSelectViewEnabled = false;
-        _configuration.TitleBackgroundCharaSelectViewPoseCaptured = false;
-        _configuration.TitleBackgroundCharaSelectViewCandidateId = string.Empty;
-        _configuration.TitleBackgroundCharaSelectViewDirH = 0;
-        _configuration.TitleBackgroundCharaSelectViewDirV = 0;
-        _configuration.TitleBackgroundCharaSelectViewDistance = 0;
-        _configuration.TitleBackgroundCharaSelectViewFovY = TitleBackgroundCameraMath.DefaultFovY;
-        _configuration.TitleBackgroundCharaSelectViewCameraX = 0;
-        _configuration.TitleBackgroundCharaSelectViewCameraY = 0;
-        _configuration.TitleBackgroundCharaSelectViewCameraZ = 0;
-        _configuration.TitleBackgroundCharaSelectViewFocusX = 0;
-        _configuration.TitleBackgroundCharaSelectViewFocusY = 0;
-        _configuration.TitleBackgroundCharaSelectViewFocusZ = 0;
-        _configuration.TitleBackgroundCharaSelectFacingCalibrationCaptured = false;
-        _configuration.TitleBackgroundCharaSelectFacingCalibrationCandidateId = string.Empty;
-        _configuration.TitleBackgroundCharaSelectFacingCalibrationOffset = 0;
-        ClearSavedPlacement();
-        _configuration.TitleBackgroundElpisLayoutVerified = false;
-        _configuration.TitleBackgroundTerritoryPath = string.Empty;
-        _configuration.TitleBackgroundTerritoryTypeId = 0;
-        _configuration.TitleBackgroundLayoutTerritoryTypeId = 0;
-        _configuration.TitleBackgroundLayoutLayerFilterKey = 0;
-        SetEnabled(false);
     }
 
     private void ClearSavedPlacement()
@@ -244,6 +212,8 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
                 return;
             }
             InitializeHooks();
+            if (_hooksReady)
+                _charaSelectService.SetTitleBackgroundTerritoryResolver(ResolveCharacterTerritory);
             _reloadRequested = _hooksReady;
         }
         catch (Exception ex)
@@ -256,6 +226,7 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
 
     private void StopNativeSession()
     {
+        _charaSelectService.SetTitleBackgroundTerritoryResolver(null);
         ResetScene();
         StopSceneHooks();
         DisposeHooks();
@@ -303,6 +274,9 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
 
     private void OnFrameworkUpdate(IFramework _)
     {
+        if (_disposed || (!_hooksReady && !_waitingForPreLogin))
+            return;
+
         if (!IsPreLogin())
         {
             if (_hooksReady)
@@ -330,7 +304,6 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
                 else
                     TitleBackgroundEnvironmentClearSkyWriter.TryApplyClearSky();
             }
-            MaintainCamera(scene);
             MaintainPlacement(scene);
             MaintainFruSceneObjectSuppression(scene);
         }
@@ -344,6 +317,7 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
 
     private void ResetScene()
     {
+        _charaSelectService.SelectedCharacterChanged -= OnCharaSelectSelectionChanged;
         _scene = null;
         _placement.Reset();
         _fruFocus.Stop();
@@ -367,8 +341,6 @@ public sealed unsafe partial class TitleScreenBackgroundService : IDisposable
         _framework.Update -= OnFrameworkUpdate;
         _clientState.Login -= OnLogin;
         _clientState.Logout -= OnLogout;
-        _charaSelectService.SelectedCharacterChanged -= OnCharaSelectSelectionChanged;
-        _charaSelectService.SetTitleBackgroundTerritoryResolver(null);
         StopNativeSession();
     }
 }

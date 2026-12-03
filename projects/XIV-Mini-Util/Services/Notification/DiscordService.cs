@@ -12,6 +12,8 @@ namespace XivMiniUtil.Services.Notification;
 public class DiscordService : IDisposable
 {
     private readonly HttpClient _httpClient;
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly CancellationToken _shutdownToken;
     private readonly Configuration _configuration;
     private readonly IPluginLog _pluginLog;
     private readonly IChatGui _chatGui;
@@ -21,7 +23,8 @@ public class DiscordService : IDisposable
         _configuration = configuration;
         _pluginLog = pluginLog;
         _chatGui = chatGui;
-        _httpClient = new HttpClient();
+        _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        _shutdownToken = _shutdown.Token;
     }
 
     public async Task SendTestNotificationAsync()
@@ -78,13 +81,17 @@ public class DiscordService : IDisposable
 
         try
         {
-            await SendPayloadAsync(payload);
+            await SendPayloadAsync(payload, isTest: true);
             _chatGui.Print("[XIV Mini Util] テスト通知を送信しました。");
+        }
+        catch (OperationCanceledException)
+        {
+            _chatGui.Print("[XIV Mini Util] テスト通知の送信を中止しました。");
         }
         catch (Exception ex)
         {
-            _pluginLog.Error(ex, "Failed to send test notification");
-            _chatGui.Print($"[XIV Mini Util] テスト通知の送信に失敗しました: {ex.Message}");
+            _pluginLog.Error("Discord test notification failed ({0}).", ex.GetType().Name);
+            _chatGui.Print("[XIV Mini Util] テスト通知の送信に失敗しました。");
         }
     }
 
@@ -162,7 +169,14 @@ public class DiscordService : IDisposable
             }
         };
 
-        await SendPayloadAsync(payload);
+        try
+        {
+            await SendPayloadAsync(payload).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // The plugin unloaded or the notification settings changed.
+        }
     }
 
     /// <summary>
@@ -188,60 +202,78 @@ public class DiscordService : IDisposable
         }
     }
 
-    private async Task SendPayloadAsync(DiscordNotificationPayload payload)
+    private async Task SendPayloadAsync(DiscordNotificationPayload payload, bool isTest = false)
     {
-        var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
-        var content = new StringContent(json, Encoding.UTF8, "application/json");
         var url = _configuration.DiscordWebhookUrl;
-
-        int retryCount = 0;
-        while (true)
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var endpoint)
+            || (endpoint.Scheme != Uri.UriSchemeHttps && endpoint.Scheme != Uri.UriSchemeHttp))
         {
+            throw new InvalidOperationException("Invalid Discord webhook URL.");
+        }
+
+        var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions
+        {
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+        });
+        var maxRetries = Math.Clamp(_configuration.NotificationRateLimitRetryMax, 0, 10);
+
+        for (var attempt = 0; ; attempt++)
+        {
+            _shutdownToken.ThrowIfCancellationRequested();
+            if ((!isTest && !_configuration.SubmarineNotificationEnabled)
+                || !string.Equals(url, _configuration.DiscordWebhookUrl, StringComparison.Ordinal))
+            {
+                throw new OperationCanceledException();
+            }
+
+            var delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
+            HttpResponseMessage? response = null;
             try
             {
-                var response = await _httpClient.PostAsync(url, content);
-                if (response.IsSuccessStatusCode)
-                {
-                    return;
-                }
-
-                if ((int)response.StatusCode == 429) // Too Many Requests
-                {
-                    // シンプルなExponential Backoff
-                    var delay = Math.Pow(2, retryCount) * 1000;
-                    await Task.Delay((int)delay);
-                }
-                else if ((int)response.StatusCode >= 500)
-                {
-                     // Server Error
-                    var delay = Math.Pow(2, retryCount) * 1000;
-                    await Task.Delay((int)delay);
-                }
-                else
-                {
-                    // 4xx系などはリトライしない
-                    var errorMsg = await response.Content.ReadAsStringAsync();
-                    throw new HttpRequestException($"Discord API returned {response.StatusCode}: {errorMsg}");
-                }
+                using var content = new StringContent(json, Encoding.UTF8, "application/json");
+                response = await _httpClient.PostAsync(endpoint, content, _shutdownToken).ConfigureAwait(false);
             }
-            catch (HttpRequestException)
+            catch (HttpRequestException) when (!_shutdownToken.IsCancellationRequested)
             {
-                 // ネットワークエラー等
-                 if (retryCount >= _configuration.NotificationRateLimitRetryMax) throw;
-                 var delay = Math.Pow(2, retryCount) * 1000;
-                 await Task.Delay((int)delay);
+                if (attempt >= maxRetries) throw new HttpRequestException("Discord network request failed.");
+            }
+            catch (OperationCanceledException) when (!_shutdownToken.IsCancellationRequested)
+            {
+                if (attempt >= maxRetries) throw new TimeoutException("Discord request timed out.");
             }
 
-            retryCount++;
-            if (retryCount > _configuration.NotificationRateLimitRetryMax)
+            using (response)
             {
-                throw new Exception("Max retry attempts reached");
+                if (response != null)
+                {
+                    if (response.IsSuccessStatusCode) return;
+
+                    var status = (int)response.StatusCode;
+                    if ((status != 429 && status < 500) || attempt >= maxRetries)
+                    {
+                        throw new HttpRequestException($"Discord API returned HTTP {status}.", null, response.StatusCode);
+                    }
+
+                    var retryAfter = response.Headers.RetryAfter;
+                    var serverDelay = retryAfter?.Delta ?? retryAfter?.Date - DateTimeOffset.UtcNow;
+                    if (serverDelay > delay) delay = serverDelay.Value;
+                }
+            }
+
+            // Task.Delay has a finite upper bound. Honor longer Retry-After values in chunks.
+            while (delay > TimeSpan.Zero)
+            {
+                var chunk = delay > TimeSpan.FromHours(1) ? TimeSpan.FromHours(1) : delay;
+                await Task.Delay(chunk, _shutdownToken).ConfigureAwait(false);
+                delay -= chunk;
             }
         }
     }
 
     public void Dispose()
     {
+        _shutdown.Cancel();
         _httpClient.Dispose();
+        _shutdown.Dispose();
     }
 }

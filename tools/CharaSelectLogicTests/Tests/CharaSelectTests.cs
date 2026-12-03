@@ -4,6 +4,7 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using System.Numerics;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using XivMiniUtil;
@@ -83,7 +84,7 @@ internal static partial class TestRunner
             {
                 var character = new Character();
 
-                CharaSelectCharacterApplier.ApplyVoice(&character, 42, loadSound: false);
+                CharaSelectCharacterApplier.ApplyVoice(&character, 42);
                 return character.Vfx.VoiceId == 42;
             }
         });
@@ -211,7 +212,8 @@ internal static partial class TestRunner
                 && pluginText.Contains("private void RegisterCommands()", StringComparison.Ordinal)
                 && pluginText.Contains("private void UnregisterCommands()", StringComparison.Ordinal)
                 && pluginText.Contains("_commandManager.AddHandler(registration.Name", StringComparison.Ordinal)
-                && pluginText.Contains("_commandManager.RemoveHandler(registration.Name", StringComparison.Ordinal)
+                && commandText.Contains("_registeredCommands.Add(registration.Name)", StringComparison.Ordinal)
+                && pluginText.Contains("_commandManager.RemoveHandler(name)", StringComparison.Ordinal)
                 && CountOccurrences(pluginText, "_commandManager.AddHandler(") == 1
                 && CountOccurrences(pluginText, "_commandManager.RemoveHandler(") == 1
                 && commandText.Contains("new(CommandName, OnCommand", StringComparison.Ordinal)
@@ -376,25 +378,112 @@ internal static partial class TestRunner
                 && !(actor with { MappingHit = false }).MatchesEntry(1, 0x2000);
         });
 
+        string ReadCharaSelectFile(string name) => File.ReadAllText(Path.Combine(FindRepositoryRoot(),
+            "projects", "XIV-Mini-Util", "Services", "CharaSelect", name));
+
+        Test(436, "voice id changes without loading a character sound", () =>
+            !ReadCharaSelectFile("CharaSelectCharacterApplier.cs").Contains("LoadCharacterSound"));
+
+        Test(437, "disabled emotes leave voice and posture untouched and clear pending replay",
+            DisabledEmoteWorkIsBlocked);
+
+        Test(438, "ordinary same-entry polls do not resolve or apply the voice again", () =>
+        {
+            var update = ExtractMethodBody(ReadCharaSelectFile("CharaSelectService.cs"), "private void UpdateCurrentEntry(");
+            var sameEntry = ExtractMethodBody(update, "if (sameEntry)");
+            var sameEntryEnd = update.IndexOf(sameEntry, StringComparison.Ordinal) + sameEntry.Length;
+            return sameEntry.Contains("ReplaySelectedEmoteIfNeeded();") && sameEntry.Contains("return;")
+                && sameEntryEnd < update.IndexOf("ResolveCharacterVoiceId(entry)", StringComparison.Ordinal)
+                && sameEntryEnd < update.IndexOf("ApplyVoiceIfChanged(", StringComparison.Ordinal);
+        });
+
+        Test(439, "CharaSelect handles each hook failure without saving or changing the emote preference", () =>
+        {
+            var hooks = ReadCharaSelectFile("CharaSelectService.NativeHooks.cs");
+            var initialize = ExtractMethodBody(hooks, "private void InitializeHooks(");
+            var initializeOne = ExtractMethodBody(hooks, "private void InitializeHook<T>(");
+            return CountOccurrences(initialize, "InitializeHook(ref ") == 3
+                && initializeOne.Contains("catch") && initializeOne.Contains("DisposeHook(hook)")
+                && initializeOne.Contains("hook = null")
+                && !hooks.Contains("_configuration.CharaSelectEmoteEnabled =")
+                && !hooks.Contains("_configuration.Save(");
+        });
+
+        Test(440, "background selection is observed independently of emote work", () =>
+        {
+            var hooks = ReadCharaSelectFile("CharaSelectService.NativeHooks.cs");
+            var update = ExtractMethodBody(hooks, "private void OnFrameworkUpdate(");
+            var detour = ExtractMethodBody(hooks, "private bool UpdateCharaSelectDisplayDetour(");
+            var idleGate = update.IndexOf("if (!_configuration.CharaSelectEmoteEnabled && SelectedCharacterChanged == null)", StringComparison.Ordinal);
+            return idleGate >= 0 && idleGate < update.IndexOf("AgentLobby.Instance()", StringComparison.Ordinal)
+                && update.Contains("if (_configuration.CharaSelectEmoteEnabled)")
+                && update.Contains("NotifySelectedCharacterObserved(")
+                && detour.Contains("PatchDisplayTerritory(") && detour.Contains("NotifySelectedCharacterObserved(");
+        });
+
+        Test(441, "recording ends on logout or before recording a different character", () =>
+        {
+            var hooks = ReadCharaSelectFile("CharaSelectService.NativeHooks.cs");
+            var detour = ExtractMethodBody(hooks, "private bool ExecuteEmoteDetour(");
+            var validate = ExtractMethodBody(hooks, "private void ValidateRecordingCharacter(");
+            var check = detour.IndexOf("ValidateRecordingCharacter()", StringComparison.Ordinal);
+            return ReadCharaSelectFile("CharaSelectService.cs").Contains("_clientState.Logout += OnLogout")
+                && hooks.Contains("OnLogout(int type, int code) => StopRecordingEmote()")
+                && check >= 0 && check < detour.IndexOf("SaveExecutedEmote(", StringComparison.Ordinal)
+                && validate.Contains("_playerState.ContentId != _recordingContentId")
+                && validate.Contains("StopRecordingEmote()");
+        });
+    }
+
+    private static unsafe bool DisabledEmoteWorkIsBlocked()
+    {
+        var type = typeof(CharaSelectService);
+        var service = (CharaSelectService)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        Character character = default;
+        character.Vfx.VoiceId = 7;
+        var actorKey = new CharaSelectActorIdentityKey(1, 0, 0, 10);
+        type.GetField("_configuration", flags)!.SetValue(service, new Configuration { CharaSelectEmoteEnabled = false });
+        type.GetField("_currentEntry", flags)!.SetValue(service, new CharaSelectCharacterState(&character, 1, 1238, 1, 42));
+        type.GetField("_replayTracker", flags)!.SetValue(service, new CharaSelectReplayTracker());
+        type.GetField("_emoteActorKey", flags)!.SetValue(service, actorKey);
+        var frames = type.GetField("_delayedReplayFrames", flags)!;
+
+        type.GetMethod("ApplyVoiceIfChanged", flags)!.Invoke(service, [Pointer.Box(&character, typeof(Character*)), (ushort)42]);
+        type.GetMethod("ResetEmoteMode", flags)!.Invoke(service, null);
+        type.GetMethod("ScheduleDelayedReplay", flags)!.Invoke(service, null);
+        if (character.Vfx.VoiceId != 7 || (int)frames.GetValue(service)! != 0)
+            return false;
+
+        frames.SetValue(service, 46);
+        type.GetMethod("ProcessDelayedReplay", flags)!.Invoke(service, null);
+        if ((int)frames.GetValue(service)! != 0)
+            return false;
+
+        frames.SetValue(service, 46);
+        service.SyncFromConfiguration();
+        return (int)frames.GetValue(service)! == 0;
     }
 
     private static unsafe bool CachedActorWriteIsBlocked(string methodName, object[]? arguments)
     {
         var service = (CharaSelectService)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(
             typeof(CharaSelectService));
-        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        FFXIVClientStructs.FFXIV.Client.Game.Character.Character character = default;
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        Character character = default;
         typeof(CharaSelectService).GetField("_currentEntry", flags)!.SetValue(service,
             new CharaSelectCharacterState(&character, 1, 1238, 1, 42));
         typeof(CharaSelectService).GetField("_disposed", flags)!.SetValue(service, true);
         typeof(CharaSelectService).GetField("_configuration", flags)!.SetValue(service,
             new Configuration { CharaSelectEmoteEnabled = true });
+        if (methodName == "ResetEmoteMode")
+            typeof(CharaSelectService).GetField("_emoteActorKey", flags)!.SetValue(service, new CharaSelectActorIdentityKey(1, 0, 0, 10));
         try
         {
             var result = typeof(CharaSelectService).GetMethod(methodName, flags)!.Invoke(service, arguments);
             return methodName == "ResetEmoteMode" || result is false;
         }
-        catch (System.Reflection.TargetInvocationException)
+        catch (TargetInvocationException)
         {
             // Native entrypoints are intentionally uninitialized: reaching one is the regression.
             return false;

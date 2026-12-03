@@ -22,11 +22,20 @@ public sealed class SubmarineDataStorage : IDisposable
     private readonly Mutex _fileMutex;
 
     private Dictionary<ulong, CharacterSubmarines> _cache = new();
-    private readonly HashSet<ulong> _dirtyContentIds = new();
-    private DateTime _lastDirtyTime = DateTime.MinValue;
-    private DateTime _lastLoadedWriteTimeUtc = DateTime.MinValue;
+    private readonly Dictionary<ulong, CharacterSubmarines> _dirty = new();
+    private DateTime _firstDirtyTime = DateTime.MaxValue;
+    private DateTime _lastDirtyTime;
+    private DateTime _nextDiskCheck;
+    private DateTime? _lastLoadedWriteTimeUtc;
+    private Task _diskWork = Task.CompletedTask;
+    private bool _readFailed;
+    private volatile bool _initialReadCompleted;
+    private bool _saveRequested;
+    private bool _disposed;
 
-    private const int SaveDebounceSeconds = 30;
+    private static readonly TimeSpan SaveDebounce = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MaxSaveDelay = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan DiskCheckInterval = TimeSpan.FromSeconds(5);
 
     public SubmarineDataStorage(IDalamudPluginInterface pluginInterface, IPluginLog pluginLog)
     {
@@ -34,19 +43,41 @@ public sealed class SubmarineDataStorage : IDisposable
         _storagePath = Path.Combine(pluginInterface.ConfigDirectory.FullName, "submarine_data.json");
         _tempStoragePath = $"{_storagePath}.{Environment.ProcessId}.tmp";
         _fileMutex = new Mutex(false, BuildMutexName(_storagePath));
-        Load();
+        CheckAndSaveIfNeeded();
     }
+
+    internal bool HasLoadedData => _initialReadCompleted;
 
     public void Dispose()
     {
-        _fileMutex.Dispose();
-    }
-
-    public void Load()
-    {
+        Task pending;
         lock (_lock)
         {
-            LoadLatestCacheUnsafe(force: true);
+            if (_disposed) return;
+            _disposed = true;
+            pending = _diskWork;
+        }
+
+        try
+        {
+            pending.Wait(TimeSpan.FromMilliseconds(500));
+        }
+        catch (Exception ex)
+        {
+            _pluginLog.Debug(ex, "Pending submarine disk work failed during dispose.");
+        }
+
+        try
+        {
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                if (SynchronizeDisk(save: true)) break;
+                Thread.Sleep(50);
+            }
+        }
+        finally
+        {
+            _fileMutex.Dispose();
         }
     }
 
@@ -54,42 +85,32 @@ public sealed class SubmarineDataStorage : IDisposable
     {
         lock (_lock)
         {
-            if (_dirtyContentIds.Count == 0)
-            {
-                return;
-            }
-
-            try
-            {
-                var mergedCache = ExecuteWithFileLock(() =>
-                {
-                    var cache = BuildMergedCacheUnsafe();
-                    WriteCacheToDiskUnsafe(cache);
-                    return cache;
-                });
-                _cache = mergedCache;
-                _dirtyContentIds.Clear();
-                _lastDirtyTime = DateTime.MinValue;
-            }
-            catch (Exception ex)
-            {
-                _pluginLog.Warning(ex, "Failed to save submarine data. The current process will retry later.");
-            }
+            if (_dirty.Count == 0) return;
+            _saveRequested = true;
+            _nextDiskCheck = DateTime.MinValue;
+            ScheduleDiskWork(DateTime.UtcNow);
         }
     }
 
     public void Update(ulong contentId, string characterName, List<SubmarineData> submarines)
     {
+        if (submarines.Count == 0) return;
+
         lock (_lock)
         {
-            LoadLatestCacheUnsafe();
+            if (_cache.TryGetValue(contentId, out var existing)
+                && existing.CharacterName == characterName
+                && existing.Submarines.Count == submarines.Count
+                && existing.Submarines.Zip(submarines).All(pair => SameSubmarine(pair.First, pair.Second)))
+            {
+                return;
+            }
 
-            _cache[contentId] = new CharacterSubmarines
+            SetDirty(contentId, new CharacterSubmarines
             {
                 CharacterName = characterName,
                 Submarines = submarines.Select(CloneSubmarineData).ToList(),
-            };
-            MarkDirty(contentId);
+            });
         }
     }
 
@@ -97,25 +118,21 @@ public sealed class SubmarineDataStorage : IDisposable
     {
         lock (_lock)
         {
-            LoadLatestCacheUnsafe();
+            if (!_cache.TryGetValue(contentId, out var existing)) return;
+            var index = existing.Submarines.FindIndex(submarine => submarine.Name == updatedSubmarine.Name);
+            if (index < 0 || SameSubmarine(existing.Submarines[index], updatedSubmarine)) return;
 
-            if (_cache.TryGetValue(contentId, out var charInfo))
-            {
-                var index = charInfo.Submarines.FindIndex(submarine => submarine.Name == updatedSubmarine.Name);
-                if (index >= 0)
-                {
-                    charInfo.Submarines[index] = CloneSubmarineData(updatedSubmarine);
-                    MarkDirty(contentId);
-                }
-            }
+            var updated = CloneCharacterSubmarines(existing);
+            updated.Submarines[index] = CloneSubmarineData(updatedSubmarine);
+            SetDirty(contentId, updated);
         }
     }
 
     public IReadOnlyDictionary<ulong, CharacterSubmarines> GetAll()
     {
+        CheckAndSaveIfNeeded();
         lock (_lock)
         {
-            LoadLatestCacheUnsafe();
             return CloneCache(_cache);
         }
     }
@@ -124,7 +141,6 @@ public sealed class SubmarineDataStorage : IDisposable
     {
         lock (_lock)
         {
-            LoadLatestCacheUnsafe();
             return _cache.TryGetValue(contentId, out var charInfo)
                 ? CloneCharacterSubmarines(charInfo)
                 : null;
@@ -133,87 +149,150 @@ public sealed class SubmarineDataStorage : IDisposable
 
     public void CheckAndSaveIfNeeded()
     {
-        if (_dirtyContentIds.Count == 0)
+        lock (_lock)
         {
-            return;
-        }
-
-        if ((DateTime.UtcNow - _lastDirtyTime).TotalSeconds >= SaveDebounceSeconds)
-        {
-            Save();
+            ScheduleDiskWork(DateTime.UtcNow);
         }
     }
 
-    private void LoadLatestCacheUnsafe(bool force = false)
+    // Only the worker touches the filesystem. The frame thread uses the in-memory copy.
+    private void ScheduleDiskWork(DateTime now)
     {
-        var currentWriteTimeUtc = GetStorageWriteTimeUtc();
-        if (!force && currentWriteTimeUtc <= _lastLoadedWriteTimeUtc)
-        {
-            return;
-        }
+        if (_disposed || !_diskWork.IsCompleted || now < _nextDiskCheck) return;
 
-        try
+        var save = _dirty.Count > 0 && (_saveRequested
+            || now - _lastDirtyTime >= SaveDebounce
+            || now - _firstDirtyTime >= MaxSaveDelay);
+        _saveRequested = false;
+        _nextDiskCheck = now.Add(DiskCheckInterval);
+        _diskWork = Task.Run(() =>
         {
-            _cache = ExecuteWithFileLock(BuildMergedCacheUnsafe);
-        }
-        catch (Exception ex)
-        {
-            _pluginLog.Warning(ex, "Failed to reload submarine data from disk. Keeping the in-memory cache.");
-        }
-    }
-
-    private Dictionary<ulong, CharacterSubmarines> BuildMergedCacheUnsafe()
-    {
-        var mergedCache = ReadCacheFromDiskUnsafe();
-        MergeDirtyEntriesUnsafe(mergedCache);
-        return mergedCache;
-    }
-
-    private void MergeDirtyEntriesUnsafe(Dictionary<ulong, CharacterSubmarines> mergedCache)
-    {
-        foreach (var contentId in _dirtyContentIds)
-        {
-            if (_cache.TryGetValue(contentId, out var charInfo))
+            if (!SynchronizeDisk(save))
             {
-                mergedCache[contentId] = CloneCharacterSubmarines(charInfo);
+                lock (_lock)
+                {
+                    _saveRequested |= save;
+                    _nextDiskCheck = DateTime.UtcNow.Add(DiskCheckInterval);
+                }
             }
-        }
+        });
     }
 
-    private Dictionary<ulong, CharacterSubmarines> ReadCacheFromDiskUnsafe()
+    private bool SynchronizeDisk(bool save)
     {
         try
         {
-            if (!File.Exists(_storagePath))
+            using var fileLock = AcquireFileLock();
+            var writeTime = GetStorageWriteTimeUtc();
+            if (!save && !_readFailed && writeTime == _lastLoadedWriteTimeUtc) return true;
+
+            Dictionary<ulong, CharacterSubmarines> merged;
+            try
             {
-                _lastLoadedWriteTimeUtc = DateTime.MinValue;
-                return new Dictionary<ulong, CharacterSubmarines>();
+                merged = ReadCacheFromDisk();
+                _readFailed = false;
+                _lastLoadedWriteTimeUtc = writeTime;
+            }
+            catch (Exception ex)
+            {
+                if (!_readFailed)
+                {
+                    _pluginLog.Warning(ex, "Failed to read submarine data. Saving is suspended until the file can be read.");
+                }
+                _readFailed = true;
+                _initialReadCompleted = true;
+                return true;
             }
 
-            var json = File.ReadAllText(_storagePath);
-            _lastLoadedWriteTimeUtc = GetStorageWriteTimeUtc();
-
-            if (string.IsNullOrWhiteSpace(json))
+            Dictionary<ulong, CharacterSubmarines> pending;
+            lock (_lock)
             {
-                return new Dictionary<ulong, CharacterSubmarines>();
+                pending = new(_dirty);
             }
 
-            var diskCache = JsonSerializer.Deserialize<Dictionary<ulong, CharacterSubmarines>>(json)
-                ?? new Dictionary<ulong, CharacterSubmarines>();
-            return CloneCache(diskCache);
+            foreach (var entry in pending)
+            {
+                merged[entry.Key] = entry.Value;
+            }
+
+            if (save && pending.Count != 0)
+            {
+                WriteCacheToDiskUnsafe(merged);
+            }
+
+            lock (_lock)
+            {
+                if (save)
+                {
+                    foreach (var entry in pending)
+                    {
+                        if (ReferenceEquals(_dirty.GetValueOrDefault(entry.Key), entry.Value))
+                        {
+                            _dirty.Remove(entry.Key);
+                        }
+                    }
+                    if (_dirty.Count == 0) _firstDirtyTime = DateTime.MaxValue;
+                }
+
+                foreach (var entry in _dirty)
+                {
+                    merged[entry.Key] = entry.Value;
+                }
+
+                _cache = merged;
+                _initialReadCompleted = true;
+            }
+
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            return false;
         }
         catch (Exception ex)
         {
-            _pluginLog.Warning(ex, "Failed to read submarine data from disk. Using an empty cache instead.");
-            _lastLoadedWriteTimeUtc = DateTime.MinValue;
-            return new Dictionary<ulong, CharacterSubmarines>();
+            _pluginLog.Warning(ex, "Failed to synchronize submarine data. Keeping the in-memory cache.");
+            return true;
         }
     }
 
-    private T ExecuteWithFileLock<T>(Func<T> action)
+    private Dictionary<ulong, CharacterSubmarines> ReadCacheFromDisk()
     {
-        using var fileLock = AcquireFileLock();
-        return action();
+        string json;
+        try
+        {
+            json = File.ReadAllText(_storagePath);
+        }
+        catch (FileNotFoundException)
+        {
+            return new();
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return new();
+        }
+
+        var data = JsonSerializer.Deserialize<Dictionary<ulong, CharacterSubmarines>>(json)
+            ?? throw new JsonException("The submarine data must contain a character dictionary.");
+        return CloneCache(data);
+    }
+
+    private void SetDirty(ulong contentId, CharacterSubmarines character)
+    {
+        _cache[contentId] = character;
+        _dirty[contentId] = character;
+        _lastDirtyTime = DateTime.UtcNow;
+        if (_firstDirtyTime == DateTime.MaxValue) _firstDirtyTime = _lastDirtyTime;
+    }
+
+    private static bool SameSubmarine(SubmarineData left, SubmarineData right)
+    {
+        return left.Name == right.Name
+            && left.Rank == right.Rank
+            && left.ReturnTime == right.ReturnTime
+            && left.RegisterTime == right.RegisterTime
+            && left.LastNotifiedReturnTime == right.LastNotifiedReturnTime
+            && left.Status == right.Status;
     }
 
     private void WriteCacheToDiskUnsafe(Dictionary<ulong, CharacterSubmarines> cache)
@@ -234,17 +313,11 @@ public sealed class SubmarineDataStorage : IDisposable
         }
     }
 
-    private void MarkDirty(ulong contentId)
-    {
-        _dirtyContentIds.Add(contentId);
-        _lastDirtyTime = DateTime.UtcNow;
-    }
-
     private IDisposable AcquireFileLock()
     {
         try
         {
-            if (!_fileMutex.WaitOne(TimeSpan.FromSeconds(5)))
+            if (!_fileMutex.WaitOne(TimeSpan.FromMilliseconds(50)))
             {
                 throw new TimeoutException("Timed out while waiting for the submarine storage file lock.");
             }
@@ -294,7 +367,7 @@ public sealed class SubmarineDataStorage : IDisposable
             ReturnTime = source.ReturnTime,
             RegisterTime = source.RegisterTime,
             LastNotifiedReturnTime = source.LastNotifiedReturnTime,
-            Status = source.Status,
+            Status = source.ReturnTime <= DateTime.UnixEpoch ? SubmarineStatus.Unknown : source.Status,
         };
     }
 

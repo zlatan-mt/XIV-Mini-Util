@@ -33,13 +33,16 @@ public sealed partial class SettingsTab
         }
 
         var canSave = _titleScreenBackgroundService.IsCharaSelectViewCaptureAvailable();
-        if (ImGui.Button(canSave ? "現在の構図を保存##TitleBackgroundView" : "初期状態に戻す##TitleBackgroundView"))
+        if (canSave && ImGui.Button("現在の構図を保存##TitleBackgroundView"))
+            _titleScreenBackgroundService.TryCaptureCharaSelectViewFromCurrentCamera(out _titleBackgroundViewMessage);
+
+        if (_titleScreenBackgroundService.HasSavedCharaSelectView())
         {
             if (canSave)
-                _titleScreenBackgroundService.TryCaptureCharaSelectViewFromCurrentCamera(out _titleBackgroundViewMessage);
-            else
+                ImGui.SameLine();
+            if (ImGui.Button("初期状態に戻す##TitleBackgroundViewReset"))
             {
-                _titleScreenBackgroundService.ResetSimpleTitleBackgroundSettings();
+                _titleScreenBackgroundService.ResetSavedCharaSelectView();
                 _titleBackgroundViewMessage = string.Empty;
             }
         }

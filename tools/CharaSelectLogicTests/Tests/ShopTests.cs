@@ -134,6 +134,44 @@ Test(436, "shop cache build coordinator reuses initial task and advances rebuild
         && !coordinator.IsCurrent(1);
 });
 
+Test(438, "shop cache retries failed and canceled initialization", () =>
+{
+    using var coordinator = new ShopCacheBuildCoordinator();
+    var failed = coordinator.Start(false, (_, _) =>
+        Task.FromException(new InvalidOperationException("missing required sheet")));
+    try
+    {
+        failed.GetAwaiter().GetResult();
+        return false;
+    }
+    catch (InvalidOperationException)
+    {
+    }
+
+    var canceledGeneration = 0;
+    var canceled = coordinator.Start(false, (gen, token) =>
+    {
+        canceledGeneration = gen;
+        return Task.Delay(Timeout.InfiniteTimeSpan, token);
+    });
+    coordinator.Cancel();
+    try
+    {
+        canceled.GetAwaiter().GetResult();
+        return false;
+    }
+    catch (OperationCanceledException)
+    {
+    }
+
+    var retried = coordinator.Start(false, (_, _) => Task.CompletedTask);
+    retried.GetAwaiter().GetResult();
+    return failed.IsFaulted
+        && canceled.IsCanceled
+        && !coordinator.IsCurrent(canceledGeneration)
+        && coordinator.Generation == 4;
+});
+
 Test(437, "colorant addon text extraction preserves legacy string8 alias handling", () =>
 {
     var root = FindRepositoryRoot();

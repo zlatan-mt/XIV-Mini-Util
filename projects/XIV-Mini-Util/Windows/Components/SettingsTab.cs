@@ -8,6 +8,8 @@ using ImGuiTableFlags = Dalamud.Bindings.ImGui.ImGuiTableFlags;
 using ImGuiWindowFlags = Dalamud.Bindings.ImGui.ImGuiWindowFlags;
 using XivMiniUtil.Services.CharaSelect;
 using XivMiniUtil.Services.Common;
+using XivMiniUtil.Services.Desynth;
+using XivMiniUtil.Services.Materia;
 using XivMiniUtil.Services.Notification;
 using XivMiniUtil.Services.Shop;
 using XivMiniUtil.Services.TitleBackground;
@@ -24,7 +26,9 @@ public sealed partial class SettingsTab : ITabComponent
     private readonly DutyReadyNotificationService _dutyReadyNotificationService;
     private readonly CharaSelectService _charaSelectService;
     private readonly TitleScreenBackgroundService _titleScreenBackgroundService;
-    private readonly bool _desynthFeatureEnabled;
+    private readonly MateriaExtractService _materiaExtractService;
+    private readonly MateriaRetrievalService _materiaRetrievalService;
+    private readonly DesynthService _desynthService;
 
     private int _settingsCategoryIndex;
     private string _shopAreaFilter = string.Empty;
@@ -50,7 +54,9 @@ public sealed partial class SettingsTab : ITabComponent
         DutyReadyNotificationService dutyReadyNotificationService,
         CharaSelectService charaSelectService,
         TitleScreenBackgroundService titleScreenBackgroundService,
-        bool desynthFeatureEnabled)
+        MateriaExtractService materiaExtractService,
+        MateriaRetrievalService materiaRetrievalService,
+        DesynthService desynthService)
     {
         _configuration = configuration;
         _devDiagnostics = devDiagnostics;
@@ -60,7 +66,9 @@ public sealed partial class SettingsTab : ITabComponent
         _dutyReadyNotificationService = dutyReadyNotificationService;
         _charaSelectService = charaSelectService;
         _titleScreenBackgroundService = titleScreenBackgroundService;
-        _desynthFeatureEnabled = desynthFeatureEnabled;
+        _materiaExtractService = materiaExtractService;
+        _materiaRetrievalService = materiaRetrievalService;
+        _desynthService = desynthService;
     }
 
     public void Draw()
@@ -90,7 +98,7 @@ public sealed partial class SettingsTab : ITabComponent
     {
         var categories = new[]
         {
-            _desynthFeatureEnabled ? "分解" : "分解（無効中）",
+            _configuration.DesynthFeatureEnabled ? "分解" : "分解（無効中）",
             "ショップ検索",
             "シャキ通知",
             "ログイン背景",
@@ -153,6 +161,7 @@ public sealed partial class SettingsTab : ITabComponent
     {
         ImGui.Text("設定のバックアップ");
         ImGui.Separator();
+        ImGui.TextUnformatted("※Discord Webhook URL を含むため、他人へ共有しないでください");
 
         if (ImGui.Button("エクスポート (クリップボード)"))
         {
@@ -266,6 +275,9 @@ public sealed partial class SettingsTab : ITabComponent
                 if (_pendingImportConfig != null)
                 {
                     _configuration.ApplyFrom(_pendingImportConfig);
+                    _materiaExtractService.SyncFromConfiguration();
+                    _materiaRetrievalService.SyncFromConfiguration();
+                    _desynthService.SyncFromConfiguration();
                     _configuration.Save();
                     _charaSelectService.SyncFromConfiguration();
                     _titleScreenBackgroundService.ReloadNativeIntegration();

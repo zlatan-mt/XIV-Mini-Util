@@ -48,35 +48,48 @@ public sealed class GameUiService
         return true;
     }
 
-    public bool TrySelectMaterializeFirstItem()
+    internal unsafe bool TryGetMaterializeFirstItem(InventoryService inventory, out InventoryItemInfo item)
     {
-        return TryFireCallbackWithFallback(
-            GameUiConstants.MaterializeAddonName,
-            GameUiConstants.MaterializeSelectCallbackPrimaryCount,
-            GameUiConstants.MaterializeSelectCallbackFallbackCount,
-            true,
-            GameUiConstants.MaterializeSelectCallbackValue0,
-            GameUiConstants.MaterializeSelectCallbackValue1);
+        item = null!;
+        var agent = AgentMaterialize.Instance();
+        if (agent == null || agent->ItemCount <= 0 || agent->ItemArraySorted == null)
+        {
+            return false;
+        }
+
+        var entry = agent->ItemArraySorted[0];
+        if (entry == null || entry->Item == null)
+        {
+            return false;
+        }
+
+        var row = entry->Item;
+        return inventory.TryGetItem(row->Container, row->Slot, out item) && MatchesSlot(row, item);
     }
 
-    public unsafe bool TryConfirmMaterializeDialog()
+    internal bool TrySelectMaterializeFirstItem(InventoryService inventory, InventoryItemInfo expected)
     {
-        nint addonPtr = _gameGui.GetAddonByName(GameUiConstants.MaterializeDialogAddonName, 1);
-        if (addonPtr == nint.Zero)
+        return TryGetMaterializeFirstItem(inventory, out var row)
+            && row == expected
+            && TryFireCallbackWithFallback(
+                GameUiConstants.MaterializeAddonName,
+                GameUiConstants.MaterializeSelectCallbackPrimaryCount,
+                GameUiConstants.MaterializeSelectCallbackFallbackCount,
+                true,
+                GameUiConstants.MaterializeSelectCallbackValue0,
+                GameUiConstants.MaterializeSelectCallbackValue1);
+    }
+
+    internal unsafe bool TryConfirmMaterializeDialog(InventoryItemInfo expected)
+    {
+        if (!TryGetAddon(GameUiConstants.MaterializeDialogAddonName, out var addon))
         {
-            _pluginLog.Warning($"アドオンが見つかりません: {GameUiConstants.MaterializeDialogAddonName}");
             return false;
         }
 
-        var addon = (AddonMaterializeDialog*)addonPtr;
-        if (addon->YesButton == null)
-        {
-            _pluginLog.Warning("マテリア精製のYesボタンが取得できません。");
-            return false;
-        }
-
-        ClickAddonButton(addon->YesButton, (AtkUnitBase*)addon);
-        return true;
+        var agent = AgentMaterialize.Instance();
+        return agent != null && MatchesSlot(agent->SelectedItem, expected)
+            && TryClickAddonButton(((AddonMaterializeDialog*)addon)->YesButton, addon);
     }
 
     public unsafe bool TryConfirmMateriaRetrieveDialog()
@@ -99,14 +112,41 @@ public sealed class GameUiService
         return addon->FireCallbackInt(GameUiConstants.MateriaRetrieveConfirmCallbackValue);
     }
 
-    public bool TryConfirmDesynth()
+    internal unsafe bool TryConfirmDesynth(InventoryItemInfo expected)
     {
+        if (!TryGetAddon(GameUiConstants.SalvageDialogAddonName, out var addon))
+        {
+            return false;
+        }
+
+        var agent = AgentSalvage.Instance();
+        var dialog = (AddonSalvageDialog*)addon;
+        if (agent == null || !MatchesSlot(&agent->DesynthItemSlot, expected)
+            || agent->DesynthItemId % 1_000_000 != expected.ItemId
+            || dialog->DesynthesizeButton == null || !dialog->DesynthesizeButton->IsEnabled)
+        {
+            return false;
+        }
+
+        foreach (ref var slot in dialog->Checkboxes)
+        {
+            if (slot.Type == SalvageDialogCheckboxType.BulkDesynth
+                && (slot.IsCheckedCached || (slot.Checkbox != null && slot.Checkbox->IsChecked)))
+            {
+                return false;
+            }
+        }
+
         return TryFireCallback(
             GameUiConstants.SalvageDialogAddonName,
             true,
             GameUiConstants.SalvageDialogConfirmValue0,
             GameUiConstants.SalvageDialogConfirmValue1);
     }
+
+    private static unsafe bool MatchesSlot(InventoryItem* item, InventoryItemInfo expected) =>
+        item != null && item->Container == expected.Container && item->Slot == expected.Slot
+        && item->ItemId == expected.ItemId && item->Flags == expected.Flags && item->Quantity == expected.Quantity;
 
     public unsafe bool IsSalvageResultOpen()
     {
@@ -216,9 +256,9 @@ public sealed class GameUiService
         }
 
         var slot = container->GetInventorySlot(item.Slot);
-        if (slot == null)
+        if (!MatchesSlot(slot, item))
         {
-            _pluginLog.Warning($"インベントリスロットが見つかりません: {item.Container}:{item.Slot}");
+            _pluginLog.Warning($"インベントリスロットが対象と一致しません: {item.Container}:{item.Slot}");
             return false;
         }
 
@@ -362,11 +402,22 @@ public sealed class GameUiService
         }
     }
 
-    private static unsafe void ClickAddonButton(AtkComponentButton* button, AtkUnitBase* addon)
+    private static unsafe bool TryClickAddonButton(AtkComponentButton* button, AtkUnitBase* addon)
     {
-        var buttonNode = button->AtkComponentBase.OwnerNode;
-        var resNode = buttonNode->AtkResNode;
-        var evt = (AtkEvent*)resNode.AtkEventManager.Event;
-        addon->ReceiveEvent(evt->State.EventType, (int)evt->Param, resNode.AtkEventManager.Event);
+        if (addon == null || !addon->IsVisible || button == null || !button->IsEnabled
+            || button->AtkComponentBase.OwnerNode == null)
+        {
+            return false;
+        }
+
+        var node = button->AtkComponentBase.OwnerNode;
+        var evt = node->AtkResNode.AtkEventManager.Event;
+        if (evt == null)
+        {
+            return false;
+        }
+
+        addon->ReceiveEvent(evt->State.EventType, (int)evt->Param, evt);
+        return true;
     }
 }

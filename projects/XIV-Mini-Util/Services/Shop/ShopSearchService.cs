@@ -47,14 +47,13 @@ public sealed class ShopSearchService
             return NotifyResult(new SearchResult(itemId, _shopDataCache.GetItemName(itemId), Array.Empty<ShopLocationInfo>(), false, "ショップデータを準備中です。"));
         }
 
-        var locations = _shopDataCache.GetShopLocations(itemId);
+        var locations = _shopDataCache.GetShopLocations(itemId, out var itemName);
         if (locations.Count == 0)
         {
-            return NotifyResult(new SearchResult(itemId, _shopDataCache.GetItemName(itemId), Array.Empty<ShopLocationInfo>(), false, "このアイテムはNPCショップでは販売されていません。"));
+            return NotifyResult(new SearchResult(itemId, itemName, Array.Empty<ShopLocationInfo>(), false, "このアイテムはNPCショップでは販売されていません。"));
         }
 
         var sorted = SortByPriority(locations);
-        var itemName = _shopDataCache.GetItemName(itemId);
 
         try
         {

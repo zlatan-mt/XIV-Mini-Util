@@ -130,6 +130,7 @@ public sealed unsafe partial class TitleScreenBackgroundService
         if (IsPreLogin() && _hooksReady && TryGetSelectedCandidate(out var current) && current.Id == selected.Id)
         {
             _scene = new TitleBackgroundScene(++_sceneGeneration, selected, layer);
+            _charaSelectService.SelectedCharacterChanged += OnCharaSelectSelectionChanged;
             _reloadRequested = false;
             ArmCamera(_scene.Value);
             StartSceneHooks();

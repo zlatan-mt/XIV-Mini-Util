@@ -15,7 +15,9 @@ public sealed class InventoryCacheService
 
     private InventoryPreviewSnapshot _snapshot = InventoryPreviewSnapshot.Empty;
     private DesynthPreviewRequest? _lastRequest;
-    private bool _dirty = true;
+    private volatile bool _dirty = true;
+    private bool _wasLoggedIn;
+    private DateTime _refreshAfter;
 
     public InventoryCacheService(InventoryService inventoryService, IPluginLog pluginLog)
     {
@@ -25,8 +27,14 @@ public sealed class InventoryCacheService
 
     public InventoryPreviewSnapshot GetSnapshot(DesynthPreviewRequest request, bool forceRefresh = false)
     {
-        if (forceRefresh || _dirty || _lastRequest == null || !_lastRequest.Equals(request))
+        var loggedIn = _inventoryService.IsPlayerLoggedIn;
+        var now = DateTime.UtcNow;
+        if (forceRefresh || _dirty || _wasLoggedIn != loggedIn || _lastRequest?.Equals(request) != true
+            || (loggedIn && now >= _refreshAfter))
         {
+            _dirty = false;
+            _wasLoggedIn = loggedIn;
+            _refreshAfter = now.AddSeconds(1);
             Refresh(request);
         }
 
@@ -45,7 +53,6 @@ public sealed class InventoryCacheService
         if (!_inventoryService.IsPlayerLoggedIn)
         {
             _snapshot = InventoryPreviewSnapshot.Empty;
-            _dirty = false;
             return;
         }
 
@@ -83,6 +90,5 @@ public sealed class InventoryCacheService
             _snapshot = InventoryPreviewSnapshot.Empty;
         }
 
-        _dirty = false;
     }
 }

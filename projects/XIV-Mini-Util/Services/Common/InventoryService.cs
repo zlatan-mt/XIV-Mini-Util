@@ -120,26 +120,28 @@ public sealed class InventoryService
     public unsafe bool TryGetItem(InventoryType containerType, int slot, out InventoryItemInfo itemInfo)
     {
         itemInfo = null!;
+        var item = GetLoadedSlot(containerType, slot);
+        return TryCreateInventoryItemInfo(item, containerType, slot, out itemInfo);
+    }
+
+    public unsafe bool IsSlotEmpty(InventoryType containerType, int slot)
+    {
+        var item = GetLoadedSlot(containerType, slot);
+        return item != null && item->ItemId == 0;
+    }
+
+    private unsafe InventoryItem* GetLoadedSlot(InventoryType containerType, int slot)
+    {
         if (!IsPlayerLoggedIn)
         {
-            return false;
+            return null;
         }
 
         var manager = InventoryManager.Instance();
-        if (manager == null)
-        {
-            _pluginLog.Error("InventoryManagerが取得できません。");
-            return false;
-        }
-
-        var container = manager->GetInventoryContainer(containerType);
-        if (container == null || slot < 0 || slot >= container->Size)
-        {
-            return false;
-        }
-
-        var item = container->GetInventorySlot(slot);
-        return TryCreateInventoryItemInfo(item, containerType, slot, out itemInfo);
+        var container = manager == null ? null : manager->GetInventoryContainer(containerType);
+        return container == null || !container->IsLoaded || slot < 0 || slot >= container->Size
+            ? null
+            : container->GetInventorySlot(slot);
     }
 
     public bool IsSameInventoryItemAvailable(InventoryItemInfo expected, out InventoryItemInfo current)
@@ -269,7 +271,7 @@ public sealed class InventoryService
             containerType,
             slot,
             canExtractMateria,
-            canDesynth);
+            canDesynth) { Flags = item->Flags };
         return true;
     }
 }

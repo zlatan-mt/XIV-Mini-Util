@@ -13,7 +13,7 @@ public sealed partial class SettingsTab
     {
         ImGui.Text("分解設定");
         ImGui.Separator();
-        if (!_desynthFeatureEnabled)
+        if (!_configuration.DesynthFeatureEnabled)
         {
             ImGui.Text("現在は無効中です。");
             ImGui.BeginDisabled();
@@ -87,7 +87,7 @@ public sealed partial class SettingsTab
             _configuration.Save();
         }
 
-        if (!_desynthFeatureEnabled)
+        if (!_configuration.DesynthFeatureEnabled)
         {
             ImGui.EndDisabled();
         }

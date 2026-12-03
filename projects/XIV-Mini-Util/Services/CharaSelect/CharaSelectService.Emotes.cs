@@ -219,11 +219,6 @@ public sealed unsafe partial class CharaSelectService
         }
 
         var character = (Character*)actor.CharacterAddress;
-        if (entry!.VoiceId != 0)
-        {
-            CharaSelectCharacterApplier.ApplyVoice(character, entry.VoiceId);
-        }
-
         var introId = GetTimelineRowId(emote, 1);
         var loopId = GetTimelineRowId(emote, 0);
 
@@ -245,7 +240,9 @@ public sealed unsafe partial class CharaSelectService
             return false;
         }
 
+        ApplyVoiceIfChanged(character, entry!.VoiceId);
         character->SetMode(plan.Mode, plan.ModeParam);
+        _emoteActorKey = actor.IdentityKey;
 
         if (plan.IntroTimelineId != 0 && plan.LoopTimelineId != 0)
         {
@@ -264,8 +261,11 @@ public sealed unsafe partial class CharaSelectService
 
     private void ResetEmoteMode()
     {
+        var emoteActorKey = _emoteActorKey;
+        _emoteActorKey = default;
         var entry = _currentEntry;
-        if (!TryResolveCurrentEntryActor(entry, out var actor))
+        if (!_configuration.CharaSelectEmoteEnabled || emoteActorKey.ContentId == 0
+            || !TryResolveCurrentEntryActor(entry, out var actor) || actor.IdentityKey != emoteActorKey)
         {
             return;
         }
@@ -273,6 +273,12 @@ public sealed unsafe partial class CharaSelectService
         var character = (Character*)actor.CharacterAddress;
         character->SetMode(CharacterModes.Normal, 0);
         character->Timeline.TimelineSequencer.PlayTimeline(IdleTimelineId, null);
+    }
+
+    private void ApplyVoiceIfChanged(Character* character, ushort voiceId)
+    {
+        if (_configuration.CharaSelectEmoteEnabled && voiceId != 0 && character->Vfx.VoiceId != voiceId)
+            CharaSelectCharacterApplier.ApplyVoice(character, voiceId);
     }
 
     private bool TryResolveCurrentEntryActor(
@@ -312,7 +318,7 @@ public sealed unsafe partial class CharaSelectService
     private void ScheduleDelayedReplay()
     {
         var entry = _currentEntry;
-        if (entry == null || CurrentSelectedEmoteId is not { } emoteId)
+        if (!_configuration.CharaSelectEmoteEnabled || entry == null || CurrentSelectedEmoteId is not { } emoteId)
         {
             return;
         }
@@ -332,6 +338,12 @@ public sealed unsafe partial class CharaSelectService
 
     private void ProcessDelayedReplay()
     {
+        if (!_configuration.CharaSelectEmoteEnabled)
+        {
+            ClearReplayState();
+            return;
+        }
+
         if (_delayedReplayFrames <= 0)
         {
             return;
@@ -358,7 +370,7 @@ public sealed unsafe partial class CharaSelectService
                     voiceEntry?.ContentId ?? 0,
                     voiceEntry?.VoiceId ?? 0))
             {
-                CharaSelectCharacterApplier.ApplyVoice(
+                ApplyVoiceIfChanged(
                     (Character*)voiceContext.CharacterAddress,
                     voiceEntry!.VoiceId);
             }
@@ -390,7 +402,7 @@ public sealed unsafe partial class CharaSelectService
             return;
         }
 
-        PlayEmote(_delayedReplayEmoteId);
+        ReplaySelectedEmoteIfNeeded();
     }
 
     private void ClearReplayState()

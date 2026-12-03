@@ -22,7 +22,7 @@ public sealed partial class Plugin
     {
         _shopSearchResultWindow.SetResult(result);
 
-        if (_configuration.ShopSearchWindowEnabled && result.Success && result.Locations.Count > 0)
+        if (_configuration.ShopSearchWindowEnabled && result.Success && result.Locations.Count >= 4)
         {
             _shopSearchResultWindow.IsOpen = true;
         }

@@ -106,7 +106,8 @@ public sealed class SubmarineTab : ITabComponent
                 ImGui.Text(sub.Rank.ToString());
 
                 ImGui.TableSetColumnIndex(2);
-                var statusText = sub.Status switch
+                var hasReturnTime = sub.ReturnTime > DateTime.UnixEpoch;
+                var statusText = !hasReturnTime ? "待機" : sub.Status switch
                 {
                     SubmarineStatus.Exploring => "探索中",
                     SubmarineStatus.Completed => "完了",
@@ -116,12 +117,12 @@ public sealed class SubmarineTab : ITabComponent
                 // 探索中でも時間が過ぎていれば完了扱い（メモリ上のステータス更新がまだの場合など）
                 // ただしStatusプロパティはメモリ読み取り時に判定されているはず
                 var now = DateTime.UtcNow;
-                if (sub.Status == SubmarineStatus.Exploring && sub.ReturnTime <= now)
+                if (hasReturnTime && sub.Status == SubmarineStatus.Exploring && sub.ReturnTime <= now)
                 {
                     statusText = "完了 (未更新)";
                     ImGui.TextColored(new Vector4(0f, 1f, 0f, 1f), statusText);
                 }
-                else if (sub.Status == SubmarineStatus.Completed)
+                else if (hasReturnTime && sub.Status == SubmarineStatus.Completed)
                 {
                     ImGui.TextColored(new Vector4(0f, 1f, 0f, 1f), statusText);
                 }
@@ -131,7 +132,7 @@ public sealed class SubmarineTab : ITabComponent
                 }
 
                 ImGui.TableSetColumnIndex(3);
-                if (sub.ReturnTime > DateTime.UnixEpoch.AddSeconds(1))
+                if (hasReturnTime)
                 {
                     var localTime = sub.ReturnTime.ToLocalTime();
                     var timeStr = localTime.ToString("MM/dd HH:mm");
@@ -175,8 +176,6 @@ internal readonly record struct SubmarineSummaryNextReturn(
 
 internal static class SubmarineSummaryCalculator
 {
-    private static readonly DateTime MinimumValidReturnTimeUtc = DateTime.UnixEpoch.AddSeconds(1);
-
     public static SubmarineSummary Calculate(
         IReadOnlyDictionary<ulong, CharacterSubmarines> allData,
         DateTime nowUtc)
@@ -195,13 +194,15 @@ internal static class SubmarineSummaryCalculator
             foreach (var submarine in characterInfo.Submarines)
             {
                 var returnTimeUtc = AsUtc(submarine.ReturnTime);
+                if (returnTimeUtc <= DateTime.UnixEpoch) continue;
+
                 if (submarine.Status == SubmarineStatus.Completed
                     || (submarine.Status == SubmarineStatus.Exploring && returnTimeUtc <= evaluationTimeUtc))
                 {
                     returnedCount++;
                 }
 
-                if (returnTimeUtc <= MinimumValidReturnTimeUtc || returnTimeUtc <= evaluationTimeUtc)
+                if (returnTimeUtc <= evaluationTimeUtc)
                 {
                     continue;
                 }

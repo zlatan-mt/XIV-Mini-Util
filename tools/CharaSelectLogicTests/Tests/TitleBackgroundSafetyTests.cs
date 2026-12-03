@@ -260,13 +260,15 @@ internal static partial class TestRunner
             var login = ReadTitleMethod("TitleScreenBackgroundService.cs", "private void OnLogin(");
             var dispose = ReadTitleMethod("TitleScreenBackgroundService.cs", "public void Dispose(");
             var teardown = ReadTitleMethod("TitleScreenBackgroundService.cs", "private void StopNativeSession(");
+            var reset = ReadTitleMethod("TitleScreenBackgroundService.cs", "private void ResetScene(");
             var hooks = ReadTitleMethod("TitleScreenBackgroundService.NativeHooks.cs", "private void DisposeHooks(");
             var sceneHooks = ReadTitleMethod("TitleScreenBackgroundService.NativeHooks.cs", "private void StopSceneHooks(");
             var lobbyUpdate = ReadTitleMethod("TitleScreenBackgroundService.NativeHooks.cs", "private byte LobbyUpdateDetour(");
             var backdrop = ReadTitleMethod("TitleScreenBackgroundService.LoginWaitBackdrop.cs", "private void DisposeLoginWaitBackdrop(");
             return login.Contains("StopNativeSession()") && dispose.Contains("StopNativeSession()")
                 && dispose.Contains("_framework.Update -= OnFrameworkUpdate") && dispose.Contains("_clientState.Login -= OnLogin")
-                && dispose.Contains("_clientState.Logout -= OnLogout") && dispose.Contains("SetTitleBackgroundTerritoryResolver(null)")
+                && dispose.Contains("_clientState.Logout -= OnLogout") && teardown.Contains("SetTitleBackgroundTerritoryResolver(null)")
+                && reset.Contains("SelectedCharacterChanged -= OnCharaSelectSelectionChanged")
                 && teardown.Contains("ResetScene()") && teardown.Contains("StopSceneHooks()") && teardown.Contains("DisposeHooks()")
                 && lobbyUpdate.Contains("map != GameLobbyType.CharaSelect") && lobbyUpdate.Contains("StopSceneHooks()")
                 && CountOccurrences(sceneHooks, "DisableHook(") == 3 && sceneHooks.Contains("DisposeLoginWaitBackdrop()")
@@ -277,9 +279,12 @@ internal static partial class TestRunner
         Test(719, "native hooks require an existing curated scene file", () =>
         {
             var start = ReadTitleMethod("TitleScreenBackgroundService.cs", "private void StartNativeSession(");
+            var createScene = ReadTitleMethod("TitleScreenBackgroundService.NativeHooks.cs", "private int CreateSceneDetour(");
             var fileCheck = start.IndexOf("!_dataManager.FileExists", StringComparison.Ordinal);
             return TitleBackgroundPathHelper.BuildLvbPath(fru.TerritoryPath) == "bg/ex3/01_nvt_n4/goe/n4gw/level/n4gw.lvb"
-                && fileCheck >= 0 && fileCheck < start.IndexOf("InitializeHooks()", StringComparison.Ordinal);
+                && fileCheck >= 0 && fileCheck < start.IndexOf("InitializeHooks()", StringComparison.Ordinal)
+                && start.Contains("SetTitleBackgroundTerritoryResolver(ResolveCharacterTerritory)")
+                && createScene.Contains("SelectedCharacterChanged += OnCharaSelectSelectionChanged");
         });
 
         Test(720, "Elpis verifies the source layout and matches the captured zero layer exactly", () =>
@@ -292,6 +297,78 @@ internal static partial class TestRunner
                 && !TitleBackgroundWriteGate.LayoutMatches(elpisScene, 7, 960, 1)
                 && capture.Contains("layout->TerritoryTypeId != candidate.TerritoryId") && capture.Contains("row.Bg.ToString()")
                 && !capture.Contains("PlacementPosition") && layer.Contains("HasSavedSourceLayout(candidate)");
+        });
+
+        Test(722, "disabled title background update exits before reading native lobby state", () =>
+        {
+            var type = typeof(TitleScreenBackgroundService);
+            var service = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+            type.GetMethod("OnFrameworkUpdate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(service, [null]);
+            return true;
+        });
+
+        Test(723, "camera replay runs only after the original game callbacks", () =>
+        {
+            var update = ReadTitleMethod("TitleScreenBackgroundService.cs", "private void OnFrameworkUpdate(");
+            var cameraHooks = new[]
+            {
+                "private void SetCameraCurveMidPointDetour(",
+                "private void CalculateCameraCurveLowAndHighPointDetour(",
+                "private void LobbySceneLoadedDetour(",
+            };
+            return !update.Contains("MaintainCamera") && cameraHooks.All(signature =>
+            {
+                var body = ReadTitleMethod("TitleScreenBackgroundService.NativeHooks.cs", signature);
+                var original = body.IndexOf(".Original(", StringComparison.Ordinal);
+                return original >= 0 && original < body.IndexOf("TryMaintainCameraFromHook(", StringComparison.Ordinal);
+            });
+        });
+
+        Test(724, "resetting saved framing preserves the active background, Elpis layout and placement", () =>
+        {
+            var type = typeof(TitleScreenBackgroundService);
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var service = (TitleScreenBackgroundService)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+            var elpis = registry.Single(candidate => candidate.RequiresSourceBackedLayout);
+            var config = new XivMiniUtil.Configuration
+            {
+                TitleBackgroundOverrideEnabled = true,
+                TitleBackgroundCharacterSelectOverrideCandidateId = elpis.Id,
+                TitleBackgroundEnvironmentNoonEnabled = false,
+                TitleBackgroundCharaSelectPlacementEnabled = true,
+                TitleBackgroundCharaSelectPlacementCandidateId = elpis.Id,
+                TitleBackgroundCharaSelectPlacementPositionCaptured = true,
+                TitleBackgroundCharaSelectPlacementPositionX = 25f,
+                TitleBackgroundElpisLayoutVerified = true,
+                TitleBackgroundTerritoryPath = elpis.TerritoryPath,
+                TitleBackgroundTerritoryTypeId = elpis.TerritoryId,
+                TitleBackgroundLayoutTerritoryTypeId = elpis.TerritoryId,
+                TitleBackgroundLayoutLayerFilterKey = 3,
+                TitleBackgroundCharaSelectViewEnabled = true,
+                TitleBackgroundCharaSelectViewCandidateId = elpis.Id,
+                TitleBackgroundCharaSelectViewPoseCaptured = true,
+                TitleBackgroundCharaSelectViewDistance = 2.7f,
+                TitleBackgroundCharaSelectFacingCalibrationCaptured = true,
+                TitleBackgroundCharaSelectFacingCalibrationCandidateId = elpis.Id,
+                TitleBackgroundCharaSelectFacingCalibrationOffset = 0.5f,
+            };
+            type.GetField("_configuration", flags)!.SetValue(service, config);
+            type.GetField("_devDiagnostics", flags)!.SetValue(service, new XivMiniUtil.Services.Common.DevDiagnosticsService(config));
+            type.GetField("_scene", flags)!.SetValue(service, new TitleBackgroundScene(1, elpis, 3));
+            service.ResetSavedCharaSelectView();
+            return !service.HasSavedCharaSelectView()
+                && config.TitleBackgroundCharaSelectViewCandidateId == string.Empty && config.TitleBackgroundCharaSelectViewDistance == 0
+                && config.TitleBackgroundCharaSelectFacingCalibrationCandidateId == string.Empty
+                && config.TitleBackgroundCharaSelectFacingCalibrationOffset == 0
+                && config.TitleBackgroundOverrideEnabled && config.TitleBackgroundCharacterSelectOverrideCandidateId == elpis.Id
+                && !config.TitleBackgroundEnvironmentNoonEnabled
+                && config.TitleBackgroundCharaSelectPlacementEnabled && config.TitleBackgroundCharaSelectPlacementPositionCaptured
+                && config.TitleBackgroundCharaSelectPlacementCandidateId == elpis.Id && config.TitleBackgroundCharaSelectPlacementPositionX == 25f
+                && config.TitleBackgroundElpisLayoutVerified && config.TitleBackgroundTerritoryPath == elpis.TerritoryPath
+                && config.TitleBackgroundTerritoryTypeId == elpis.TerritoryId && config.TitleBackgroundLayoutTerritoryTypeId == elpis.TerritoryId
+                && config.TitleBackgroundLayoutLayerFilterKey == 3
+                && (bool)type.GetField("_reloadRequested", flags)!.GetValue(service)!;
         });
     }
 

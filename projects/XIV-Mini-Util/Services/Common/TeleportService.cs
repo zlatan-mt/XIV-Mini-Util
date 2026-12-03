@@ -17,8 +17,6 @@ public sealed class TeleportService
     private readonly IPluginLog _pluginLog;
     private readonly Dictionary<uint, List<AetheryteEntry>> _aetheryteByTerritory = new();
     private bool _aetheryteCacheReady;
-    private readonly HashSet<uint> _unlockedAetherytes = new();
-    private bool _unlockedCacheReady;
 
     public TeleportService(IDataManager dataManager, IAetheryteList aetheryteList, IPluginLog pluginLog)
     {
@@ -50,16 +48,14 @@ public sealed class TeleportService
             return false;
         }
 
-        // テレポ可能かチェック（アンロック済み）
-        if (!IsAetheryteUnlocked(aetheryteId))
+        var destination = _aetheryteList.FirstOrDefault(entry => entry.AetheryteId == aetheryteId);
+        if (destination == null)
         {
             _pluginLog.Warning($"エーテライト未解放: {aetheryteName} (ID:{aetheryteId})");
             return false;
         }
 
-        // サブインデックスが必要なケースに備えて、解放済みリストから補完する
-        var subIndex = GetUnlockedAetheryteSubIndex(aetheryteId);
-        var result = telepo->Teleport(aetheryteId, subIndex);
+        var result = telepo->Teleport(aetheryteId, destination.SubIndex);
         if (result)
         {
             _pluginLog.Information($"テレポ開始: {aetheryteName} (ID:{aetheryteId})");
@@ -89,49 +85,8 @@ public sealed class TeleportService
     /// <summary>
     /// 指定したエーテライトがアンロック済みかチェック
     /// </summary>
-    public bool IsAetheryteUnlocked(uint aetheryteId)
-    {
-        EnsureUnlockedCache();
-        return _unlockedAetherytes.Contains(aetheryteId);
-    }
-
-    private byte GetUnlockedAetheryteSubIndex(uint aetheryteId)
-    {
-        foreach (var entry in _aetheryteList)
-        {
-            if (entry.AetheryteId != aetheryteId)
-            {
-                continue;
-            }
-
-            var subIndex = GetSubIndexFromEntry(entry);
-            if (subIndex.HasValue)
-            {
-                return subIndex.Value;
-            }
-        }
-
-        return 0;
-    }
-
-    private static byte? GetSubIndexFromEntry(object entry)
-    {
-        var property = entry.GetType().GetProperty("SubIndex");
-        if (property == null)
-        {
-            return null;
-        }
-
-        var value = property.GetValue(entry);
-        return value switch
-        {
-            byte b => b,
-            ushort s => (byte)Math.Clamp(s, byte.MinValue, byte.MaxValue),
-            uint u => (byte)Math.Clamp(u, byte.MinValue, byte.MaxValue),
-            int i when i >= 0 => (byte)Math.Clamp(i, byte.MinValue, byte.MaxValue),
-            _ => null,
-        };
-    }
+    public bool IsAetheryteUnlocked(uint aetheryteId) =>
+        _aetheryteList.Any(entry => entry.AetheryteId == aetheryteId);
 
     private AetheryteEntry? FindNearestAetheryte(uint territoryTypeId, float mapX, float mapY)
     {
@@ -252,21 +207,6 @@ public sealed class TeleportService
         _aetheryteCacheReady = true;
     }
 
-    private void EnsureUnlockedCache()
-    {
-        if (_unlockedCacheReady)
-        {
-            return;
-        }
-
-        _unlockedAetherytes.Clear();
-        foreach (var entry in _aetheryteList)
-        {
-            _unlockedAetherytes.Add(entry.AetheryteId);
-        }
-
-        _unlockedCacheReady = true;
-    }
 }
 
 public sealed record AetheryteInfo(uint AetheryteId, string Name);

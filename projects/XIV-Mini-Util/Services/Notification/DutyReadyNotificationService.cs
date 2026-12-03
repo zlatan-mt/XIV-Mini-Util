@@ -31,6 +31,8 @@ public sealed class DutyReadyNotificationService : IDisposable
     private bool _isRinging;
     private DateTime _ringingStartedAt;
     private DateTime _lastPlayedAt;
+    private DateTime _nextWindowCheckAt;
+    private bool _gameWindowInactive;
     public DutyReadyNotificationService(
         IFramework framework,
         Configuration configuration,
@@ -65,9 +67,20 @@ public sealed class DutyReadyNotificationService : IDisposable
 
     private void OnFrameworkUpdate(IFramework _)
     {
+        if (!_configuration.DutyReadySoundNotificationEnabled)
+        {
+            StopRinging();
+            _wasVisible = false;
+            return;
+        }
+
         var now = DateTime.UtcNow;
         var visible = IsAnyDutyReadyConfirmVisible(now);
-        var gameWindowInactive = IsGameWindowInactive();
+        if (visible && (!_wasVisible || now >= _nextWindowCheckAt))
+        {
+            _gameWindowInactive = IsGameWindowInactive();
+            _nextWindowCheckAt = now.AddMilliseconds(200);
+        }
 
         if (visible && !_wasVisible)
         {
@@ -78,8 +91,7 @@ public sealed class DutyReadyNotificationService : IDisposable
         if (visible
             && !_triggeredForCurrentVisible
             && !_mutedForCurrentVisible
-            && _configuration.DutyReadySoundNotificationEnabled
-            && gameWindowInactive)
+            && _gameWindowInactive)
         {
             StartRinging(now);
             _triggeredForCurrentVisible = true;
@@ -89,10 +101,10 @@ public sealed class DutyReadyNotificationService : IDisposable
         {
             var duration = TimeSpan.FromSeconds(Math.Clamp(_configuration.DutyReadySoundDurationSeconds, 3, 30));
             var timedOut = now - _ringingStartedAt >= duration;
-            if (!visible || timedOut || !_configuration.DutyReadySoundNotificationEnabled || !gameWindowInactive)
+            if (!visible || timedOut || !_gameWindowInactive)
             {
                 StopRinging();
-                if (visible && !gameWindowInactive && !timedOut)
+                if (visible && !_gameWindowInactive && !timedOut)
                 {
                     _triggeredForCurrentVisible = false;
                 }
@@ -137,7 +149,6 @@ public sealed class DutyReadyNotificationService : IDisposable
     private static bool IsGameWindowInactive()
     {
         using var currentProcess = Process.GetCurrentProcess();
-        currentProcess.Refresh();
 
         var gameWindow = currentProcess.MainWindowHandle;
         if (gameWindow == IntPtr.Zero)

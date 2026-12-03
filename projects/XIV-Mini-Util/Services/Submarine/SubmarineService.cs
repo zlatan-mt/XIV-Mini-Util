@@ -50,12 +50,10 @@ public sealed unsafe class SubmarineService : IDisposable
 
     private void OnUpdate(IFramework framework)
     {
-        if (!_configuration.SubmarineTrackerEnabled) return;
+        _storage.CheckAndSaveIfNeeded();
+        if (!_configuration.SubmarineTrackerEnabled || !_storage.HasLoadedData) return;
 
         var now = DateTime.UtcNow;
-
-        // 1. データ保存のデバウンスチェック
-        _storage.CheckAndSaveIfNeeded();
 
         // 2. ポーリング間隔チェック
         if ((now - _lastPollTime).TotalSeconds < PollIntervalSeconds) return;
@@ -153,18 +151,9 @@ public sealed unsafe class SubmarineService : IDisposable
             var returnTime = DateTime.UnixEpoch.AddSeconds(subData.ReturnTime);
 
             var status = SubmarineStatus.Unknown;
-            if (returnTime <= DateTime.UnixEpoch.AddSeconds(1)) // 0 or very small
+            if (subData.ReturnTime > 0)
             {
-                status = SubmarineStatus.Completed; // or idle?
-                // 帰還時間が0の場合は、未出港か完了後回収済み
-            }
-            else if (nowUtc < returnTime)
-            {
-                status = SubmarineStatus.Exploring;
-            }
-            else
-            {
-                status = SubmarineStatus.Completed;
+                status = nowUtc < returnTime ? SubmarineStatus.Exploring : SubmarineStatus.Completed;
             }
 
             var submarine = new SubmarineData
@@ -186,7 +175,7 @@ public sealed unsafe class SubmarineService : IDisposable
             submarines.Add(submarine);
         }
 
-        return (cid, characterName, world, submarines);
+        return submarines.Count == 0 ? null : (cid, characterName, world, submarines);
     }
 
     /// <summary>

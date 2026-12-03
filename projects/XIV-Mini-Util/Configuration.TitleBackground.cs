@@ -45,6 +45,26 @@ public sealed partial class Configuration
     public string TitleBackgroundSetCameraCurveMidPointSignature { get; set; } = TitleBackgroundKnownSignatures.SetCameraCurveMidPoint;
     public string TitleBackgroundCalculateCameraCurveLowAndHighPointSignature { get; set; } = TitleBackgroundKnownSignatures.CalculateCameraCurveLowAndHighPoint;
 
+    internal void ResetSavedCharaSelectView()
+    {
+        TitleBackgroundCharaSelectViewEnabled = false;
+        TitleBackgroundCharaSelectViewPoseCaptured = false;
+        TitleBackgroundCharaSelectViewCandidateId = string.Empty;
+        TitleBackgroundCharaSelectViewDirH = 0;
+        TitleBackgroundCharaSelectViewDirV = 0;
+        TitleBackgroundCharaSelectViewDistance = 0;
+        TitleBackgroundCharaSelectViewFovY = TitleBackgroundCameraMath.DefaultFovY;
+        TitleBackgroundCharaSelectViewCameraX = 0;
+        TitleBackgroundCharaSelectViewCameraY = 0;
+        TitleBackgroundCharaSelectViewCameraZ = 0;
+        TitleBackgroundCharaSelectViewFocusX = 0;
+        TitleBackgroundCharaSelectViewFocusY = 0;
+        TitleBackgroundCharaSelectViewFocusZ = 0;
+        TitleBackgroundCharaSelectFacingCalibrationCaptured = false;
+        TitleBackgroundCharaSelectFacingCalibrationCandidateId = string.Empty;
+        TitleBackgroundCharaSelectFacingCalibrationOffset = 0;
+    }
+
     private void ApplyTitleBackgroundFrom(Configuration source)
     {
         TitleBackgroundOverrideEnabled = source.TitleBackgroundOverrideEnabled;
