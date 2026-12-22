@@ -1,6 +1,6 @@
 # AGENTS.md — XIV Mini Util
 
-Dalamud plugin `XIV Mini Util` for FFXIV. A personal plugin: do not assume public release at scale, operations or an SLA.
+Dalamud plugin `XIV Mini Util` for FFXIV. A personal plugin: do not assume public release at scale, operations or an SLA. Do not use the old spec-driven tool workflow.
 
 ## 1. Project boundary
 
@@ -29,7 +29,7 @@ Dalamud plugin `XIV Mini Util` for FFXIV. A personal plugin: do not assume publi
 
 - **Any code change**: follow the existing C# / Dalamud / ImGui patterns (`GameUiService` + `AddonStateTracker`, `ShopDataCache.InitializeAsync()`, `OnSearchCompleted`).
 - **Build or release**: use the commands in §6. If the change affects distribution, check `pluginmaster.json`, `CHANGELOG.md` and `docs/release/custom-plugin-distribution.md`.
-- **Title Background / Character Select**: read §8 and the guide it names before editing, before writing a delegate brief for it, and before reading an in-game report. Other tasks do not need it.
+- **Title Background / Character Select**: read §8, the guide and the skill it names before editing, before writing a delegate brief for it, and before reading an in-game report. Other tasks do not need it.
 - **Review**: the shared policy applies. §7 lists the XIV-specific must-fix items.
 
 ## 5. Core invariants
@@ -64,10 +64,10 @@ bash scripts/release-build.sh                                       # WSL/Linux 
 
 Applies to `Services/TitleBackground/`, `Services/CharaSelect/`, `Windows/Components/SettingsTab.TitleBackground.cs` and `.CharaSelect.cs`, `Configuration.TitleBackground.cs` and `.CharaSelect.cs`, and `tools/CharaSelectLogicTests/`.
 
-- Read `docs/agent-guides/title-background.md` first. It is the canon for this feature and takes priority over the in-game check rule in §5. If the `/title-background` skill is installed on the machine, read it too.
-- The feature is frozen (maintenance only). Edit it only to repair a build break, crash or critical defect, or when the user explicitly asks.
+- Read `docs/agent-guides/title-background.md` and the `/title-background` skill first. Where they disagree, the skill wins; both take priority over the in-game check rule in §5. The skill is not in this repository: if the machine does not have it, follow the guide and say the skill was not read.
+- The feature is frozen (maintenance only). Investigate or edit it only for the minimum repair of a build break, crash or critical defect, or when the user explicitly asks.
 - Never loosen the safety gates, run-scoped decisions, pre-login snapshot, non-persistent probes or `PersistentApplyEnabled`, and never feed world coordinates into FixOn or the camera focus. The guide records the only approved exception.
-- The normal screen keeps at most 4 controls and 6 status lines. Hiding items in collapsed sections does not count as reducing them.
+- The normal screen shows at most a tenth of the old Developer view, with at most 4 controls and 6 status lines. Hiding items (collapsed sections, tree nodes, view switches, closed tabs) does not count as reducing them.
 
 ## 9. Replies
 
