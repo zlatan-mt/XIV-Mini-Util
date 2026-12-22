@@ -1,78 +1,75 @@
 # AGENTS.md — XIV Mini Util
 
-FFXIV 用 Dalamud プラグイン `XIV Mini Util` の開発リポジトリ。古い仕様駆動ツール前提のワークフローは使わない。
+Dalamud plugin `XIV Mini Util` for FFXIV. A personal plugin: do not assume public release at scale, operations or an SLA.
 
 ## 1. Project boundary
 
-- 対象: Dalamud API 15 / .NET 10、`Dalamud.NET.Sdk/15.0.0`。
-- メインプロジェクト: `projects/XIV-Mini-Util/XivMiniUtil.csproj`（エントリ `Plugin.cs`、設定 `Configuration.cs`、UI `Windows/`、機能 `Services/`、モデル `Models/`）。
-- 個人利用のプラグイン。一般公開・大規模運用・SLA を前提にしない。
+- Target: Dalamud API 15 / .NET 10, `Dalamud.NET.Sdk/15.0.0`. Stable and Testing both use `DalamudApiLevel=15`.
+- Main project: `projects/XIV-Mini-Util/XivMiniUtil.csproj` (entry `Plugin.cs`, settings `Configuration.cs`, UI `Windows/`, features `Services/`, models `Models/`).
+- Features under `Services/`: `Materia` (extraction), `Desynth`, `Shop` (NPC vendor search), `Market` (Universalis prices), `Checklist` (daily and weekly tasks), `Submarine`, `Notification` (Discord and duty-pop alerts).
 
-## 2. Source of truth / precedence
+## 2. Source of truth
 
-1. 実コード、実テスト、Git 履歴、GitHub 上の実状態
-2. この `AGENTS.md`
-3. `docs/`（設計・リリース・タスク資料。常時読む必要はない）
+1. Code, tests, Git history and the actual state on GitHub
+2. This `AGENTS.md`
+3. `docs/` (design, release and task notes; read only what the task needs)
 
 ## 3. Repository identity guard
 
-- canonical は `zlatan-mt/XIV-Mini-Util`（`https://github.com/zlatan-mt/XIV-Mini-Util.git`）だけ。
-- 実装・調査・GitHub 確認の前に次を実行する。
+- The only canonical repository is `zlatan-mt/XIV-Mini-Util` (`https://github.com/zlatan-mt/XIV-Mini-Util.git`). Never use another repository's history, branches, PRs or checkouts as a base or reference.
+- Before implementing, investigating or checking GitHub, run the commands below. Do not start if `origin` or `nameWithOwner` differs from the canonical name, or the main SHA cannot be read.
 
-  ```powershell
+  ```bash
   git remote get-url origin
   gh repo view --json nameWithOwner
   git rev-parse origin/main
   ```
 
-- `origin` と `nameWithOwner` が canonical と一致し、対象 main SHA を取得できない場合は作業を開始しない。別 repository の履歴・branch・PR・checkout を base や reference にしない。
-
 ## 4. Required routing
 
-- **通常タスク**: まず変更対象ファイル・影響範囲・確認方法を短く把握する。既存の C# / Dalamud / ImGui 実装パターン（`GameUiService` + `AddonStateTracker`、`ShopDataCache.InitializeAsync()`、`OnSearchCompleted` 等）に合わせる。
-- **ビルド／リリース**: §6 のコマンド。配布に影響する変更は `pluginmaster.json`、`CHANGELOG.md`、`docs/release/custom-plugin-distribution.md` を確認する。
-- **Title Background / Character Select を触る場合のみ**: `docs/agent-guides/title-background.md` と `/title-background` skill を先に読む。Sonnet/Codex へ委譲する subagent プロンプトを書く前、実機レポート判読前も同じ。それ以外のタスクではこの契約を読む必要はない。
-- **review 判断基準**: 共通のreview policyは承認済みworkflowで選択されたreview orchestrationの責務とし、このrepoはXIV固有の差分だけを §7 に定義する。Sol Review Bridgeは `RETIRED_FROM_ACTIVE_AGENT_ROUTING` であり、Alpheusは利用可能になった場合の将来のreview orchestration ownerである。ここでAlpheusのimplementationやreadinessを断定しない。
-- **主な機能領域**: `Services/Materia`（マテリア精製）、`Services/Desynth`（分解）、`Services/Shop`（NPC 販売検索）、`Services/Market`（Universalis 価格）、`Services/Checklist`（日課・週課）、`Services/Submarine`（潜水艦）、`Services/Notification`（Discord / シャキ通知）。
+- **Any code change**: follow the existing C# / Dalamud / ImGui patterns (`GameUiService` + `AddonStateTracker`, `ShopDataCache.InitializeAsync()`, `OnSearchCompleted`).
+- **Build or release**: use the commands in §6. If the change affects distribution, check `pluginmaster.json`, `CHANGELOG.md` and `docs/release/custom-plugin-distribution.md`.
+- **Title Background / Character Select**: read §8 and the guide it names before editing, before writing a delegate brief for it, and before reading an in-game report. Other tasks do not need it.
+- **Review**: the shared policy applies. §7 lists the XIV-specific must-fix items.
 
 ## 5. Core invariants
 
-- ユーザーの未コミット変更を勝手に戻さない。
-- ゲーム UI、自動操作、テレポ、通知に関わる変更は副作用を明示して確認する。
-- 非同期初期化・イベント通知は既存の流れ（`InitializeAsync()` / `OnSearchCompleted` 等）に合わせる。
-- 設定項目を増やす場合は `Configuration.cs`・該当 UI タブ・利用サービスの整合を取る。
-- 不要な抽象化や無関係なリファクタ、依存追加をしない。コメントはコードで意図が読めない箇所に限る。
-- 実機確認が必要になりそうな項目は、実装と同時に必要情報を自動取得する診断経路を用意する。原則として1回の操作または1回の対象フローで必要情報を収集し、要約レポートをファイル保存してクリップボードへコピーできる形にする。ユーザーに多数の目視確認・診断キー手動検索・同じ設定変更やログ採取の反復を求めない。
+- Do not revert the user's uncommitted changes.
+- For changes that touch game UI, automated actions, teleport or notifications, state the side effects and verify them.
+- Keep asynchronous initialization and event notification on the existing flow (`InitializeAsync()`, `OnSearchCompleted`).
+- When adding a setting, keep `Configuration.cs`, its UI tab and the services that use it consistent.
+- No unneeded abstraction, unrelated refactoring or new dependency. Comment only where the code does not show the intent.
+- When a change will need an in-game check, build the diagnostic path with it: one action or one pass through the flow collects everything, and the summary report is saved to a file and copied to the clipboard. Do not ask the user for many visual checks, manual searches for diagnostic keys, or repeated setting changes and log captures.
 
 ## 6. Validation entry points
 
 ```bash
-dotnet build projects/XIV-Mini-Util/XivMiniUtil.csproj              # 基本
-dotnet build projects/XIV-Mini-Util/XivMiniUtil.csproj -c Release   # リリース成果物に関わる場合
-dotnet run --project tools/CharaSelectLogicTests                    # Title Background / Character Select ロジック
-bash scripts/release-build.sh                                       # WSL/Linux 補助
+dotnet build projects/XIV-Mini-Util/XivMiniUtil.csproj              # basic
+dotnet build projects/XIV-Mini-Util/XivMiniUtil.csproj -c Release   # when release output is affected
+dotnet run --project tools/CharaSelectLogicTests                    # Title Background / Character Select logic
+bash scripts/release-build.sh                                       # WSL/Linux helper
 ```
 
-- Windows ネイティブで Release パッケージまで検証する場合は `powershell -ExecutionPolicy Bypass -File scripts/release-build.ps1`。
-- Debug ビルドは `XivMiniUtil.Dev` として devPlugins に出力。Stable / Testing とも `Dalamud.NET.Sdk/15.0.0` / `DalamudApiLevel=15`。
-- WSL / Linux では一部 Dalamud DLL がなく警告が抑制される。ゲーム内挙動はロジックテストとビルドだけでは確認できないため、未確認範囲を必ず明記する。
+- To verify the Release package on Windows: `powershell -ExecutionPolicy Bypass -File scripts/release-build.ps1`.
+- Debug builds are written to devPlugins as `XivMiniUtil.Dev`.
+- WSL/Linux lacks some Dalamud DLLs, so warnings are suppressed there. Logic tests and builds do not prove in-game behavior; always state what was not checked in game.
 
-## 7. Safety / prohibited actions（XIV 固有の review 差分含む）
+## 7. Safety / prohibited actions (XIV-specific must-fix items)
 
-- 実機安全境界（安全ゲート、run-scoped 判定、pre-login snapshot、非永続 probe、`PersistentApplyEnabled`、world 座標を FixOn／カメラ焦点へ流さない）を自動化を理由に緩めない。詳細は `docs/agent-guides/title-background.md`。
-- 配布物（`pluginmaster.json` / Release zip 内 manifest / 追加依存 DLL）の破損を伴う変更は MUST FIX 相当。
-- ゲーム UI 自動操作・テレポ・通知の意図しない副作用、ユーザーデータ（設定・保存 view・プリセット）の破損は MUST FIX 相当。
-- credential / token を表示・保存・コミットしない。
+- Broken distribution files (`pluginmaster.json`, the manifest inside the Release zip, added dependency DLLs) are must-fix.
+- Unintended side effects of game UI automation, teleport or notifications, and damage to user data (settings, saved views, presets), are must-fix.
+- Never display, save or commit credentials or tokens.
 
 ## 8. Title Background UI・実機確認の恒久契約
 
-この節の詳細は `docs/agent-guides/title-background.md` にある（フィーチャー横断契約なので nested `AGENTS.md` ではなく通常ドキュメント）。Title Background / Character Select（`Services/TitleBackground/`・`Services/CharaSelect/`・`Windows/Components/SettingsTab.TitleBackground.cs` / `.CharaSelect.cs`・`Configuration.TitleBackground.cs` / `.CharaSelect.cs`・`tools/CharaSelectLogicTests/`）を触るなら、そのガイドと `/title-background` skill を先に読む。恒久契約は root の「実機確認は必要最小限」より優先する。要点だけ:
+Applies to `Services/TitleBackground/`, `Services/CharaSelect/`, `Windows/Components/SettingsTab.TitleBackground.cs` and `.CharaSelect.cs`, `Configuration.TitleBackground.cs` and `.CharaSelect.cs`, and `tools/CharaSelectLogicTests/`.
 
-- 通常画面の常時表示量は旧 Developer 表示の 10 分の 1 以下、操作部品最大 4 個、状態行最大 6 行。折りたたみ等の見かけ上の削減は禁止。
-- 実機確認フローはユーザー操作を「1クリック → ログアウト → ログイン → 自動コピーされたレポートを貼る」だけに限定する。
-- 安全ゲート・run-scoped 判定・pre-login snapshot・非永続 probe・`PersistentApplyEnabled` を緩めない。world 座標を FixOn／カメラ焦点へ流さない。
+- Read `docs/agent-guides/title-background.md` first. It is the canon for this feature and takes priority over the in-game check rule in §5. If the `/title-background` skill is installed on the machine, read it too.
+- The feature is frozen (maintenance only). Edit it only to repair a build break, crash or critical defect, or when the user explicitly asks.
+- Never loosen the safety gates, run-scoped decisions, pre-login snapshot, non-persistent probes or `PersistentApplyEnabled`, and never feed world coordinates into FixOn or the camera focus. The guide records the only approved exception.
+- The normal screen keeps at most 4 controls and 6 status lines. Hiding items in collapsed sections does not count as reducing them.
 
-## 9. 出力ルール
+## 9. Replies
 
-- 返答は「何を変えたか / どう確認したか / 残課題」の順で簡潔に。
-- ファイル名・コマンド名・設定名は確認しやすい形で示す。長いログは貼らず要点を要約する。
+- Report briefly in this order: what changed, how it was checked, what remains.
+- Show file, command and setting names exactly. Summarize long logs instead of pasting them.
