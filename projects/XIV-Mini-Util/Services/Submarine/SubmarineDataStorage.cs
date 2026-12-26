@@ -249,7 +249,10 @@ public sealed class SubmarineDataStorage : IDisposable
                     json = Encoding.UTF8.GetString(bytes);
                 else
                 {
-                    using var reader = new StreamReader(bytes == null ? file : new MemoryStream(bytes));
+                    // The file stream is unbuffered, so read large files in larger chunks.
+                    using var reader = bytes == null
+                        ? new StreamReader(file, bufferSize: 8192)
+                        : new StreamReader(new MemoryStream(bytes));
                     json = reader.ReadToEnd();
                 }
             }
