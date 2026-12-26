@@ -12,12 +12,10 @@ namespace XivMiniUtil.Windows.Components;
 
 public sealed class SearchTab : ITabComponent
 {
-    private sealed record SearchResults(string Heading, (uint Id, string Label)[] Items);
-
     private readonly ShopDataCache _shopDataCache;
     private readonly ShopSearchService _shopSearchService;
     private string _searchQuery = string.Empty;
-    private SearchResults? _searchResults;
+    private IReadOnlyList<(uint Id, string Label)> _searchResults = Array.Empty<(uint, string)>();
     private bool _isSearching;
     private string? _searchStatusMessage;
     private CancellationTokenSource? _searchCts;
@@ -62,7 +60,7 @@ public sealed class SearchTab : ITabComponent
             _ = ExecuteSearchAsync(_searchQuery);
         }
 
-        SearchResults? results;
+        IReadOnlyList<(uint Id, string Label)> results;
         bool isSearching;
         string? statusMessage;
         lock (_searchLock)
@@ -83,11 +81,12 @@ public sealed class SearchTab : ITabComponent
 
         ImGui.Separator();
         ImGui.BeginChild("SearchResults", new Vector2(0, -1), true);
-        if (!isSearching && results != null)
+        if (!isSearching && results.Count > 0)
         {
-            ImGui.Text(results.Heading);
-            foreach (var (id, label) in results.Items)
+            ImGui.Text($"検索結果: {results.Count}件");
+            for (var i = 0; i < results.Count; i++)
             {
+                var (id, label) = results[i];
                 if (ImGui.Selectable(label))
                 {
                     _shopSearchService.Search(id);
@@ -122,24 +121,23 @@ public sealed class SearchTab : ITabComponent
             source = new CancellationTokenSource();
             _searchCts = source;
             _isSearching = true;
-            _searchResults = null;
+            _searchResults = Array.Empty<(uint, string)>();
             _searchStatusMessage = null;
         }
 
         var token = source.Token;
         try
         {
-            var items = await Task.Run(() => _shopDataCache.SearchItemsByName(query, 50, token)
+            var results = await Task.Run(() => _shopDataCache.SearchItemsByName(query, 50, token)
                 .Select(static item => (item.Id, Label: $"{item.Name}##{item.Id}"))
                 .ToArray(), token).ConfigureAwait(false);
-            var results = items.Length == 0 ? null : new SearchResults($"検索結果: {items.Length}件", items);
 
             lock (_searchLock)
             {
                 if (ReferenceEquals(_searchCts, source))
                 {
                     _searchResults = results;
-                    _searchStatusMessage = results == null ? "該当するアイテムがありません（0件）" : null;
+                    _searchStatusMessage = results.Length == 0 ? "該当するアイテムがありません（0件）" : null;
                 }
             }
         }
