@@ -15,6 +15,11 @@ public sealed class SubmarineTab : ITabComponent
 {
     private readonly Configuration _configuration;
     private readonly SubmarineDataStorage _submarineDataStorage;
+    private (ulong Id, string Name, string Label)[] _tabs = [];
+    private IReadOnlyDictionary<ulong, CharacterSubmarines>? _snapshot;
+    private DateTime _summaryAtUtc;
+    private string _returnedCountText = string.Empty;
+    private SubmarineSummaryNextReturn? _nextReturn;
 
     public SubmarineTab(Configuration configuration, SubmarineDataStorage submarineDataStorage)
     {
@@ -34,25 +39,23 @@ public sealed class SubmarineTab : ITabComponent
         }
 
         var allData = _submarineDataStorage.GetAll();
+        var nowUtc = DateTime.UtcNow;
+        RefreshSnapshot(allData, nowUtc);
         if (allData.Count == 0)
         {
             ImGui.Text("潜水艦情報がありません。FCハウスに入室してください。");
             return;
         }
 
-        var nowUtc = DateTime.UtcNow;
-        DrawSummary(allData, nowUtc);
+        DrawSummary(nowUtc);
 
         if (ImGui.BeginTabBar("SubmarineChars"))
         {
-            foreach (var kvp in allData)
+            foreach (var tab in _tabs)
             {
-                var charInfo = kvp.Value;
-                var charName = string.IsNullOrEmpty(charInfo.CharacterName) ? $"ID: {kvp.Key}" : charInfo.CharacterName;
-
-                if (ImGui.BeginTabItem($"{charName}##{kvp.Key}"))
+                if (ImGui.BeginTabItem(tab.Label))
                 {
-                    DrawSubmarineList(charInfo.Submarines);
+                    DrawSubmarineList(allData[tab.Id].Submarines);
                     ImGui.EndTabItem();
                 }
             }
@@ -60,12 +63,38 @@ public sealed class SubmarineTab : ITabComponent
         }
     }
 
-    private static void DrawSummary(IReadOnlyDictionary<ulong, CharacterSubmarines> allData, DateTime nowUtc)
+    private void RefreshSnapshot(IReadOnlyDictionary<ulong, CharacterSubmarines> allData, DateTime nowUtc)
     {
-        var summary = SubmarineSummaryCalculator.Calculate(allData, nowUtc);
-        ImGui.Text($"帰還済み（全キャラクター）: {summary.ReturnedCount}隻");
+        // GetAll returns the same immutable snapshot until a character or submarine changes.
+        if (!ReferenceEquals(allData, _snapshot))
+        {
+            Array.Resize(ref _tabs, allData.Count);
+            var index = 0;
+            foreach (var (id, character) in allData)
+            {
+                ref var tab = ref _tabs[index++];
+                var name = string.IsNullOrEmpty(character.CharacterName) ? $"ID: {id}" : character.CharacterName;
+                if (tab.Id != id || tab.Name != name)
+                    tab = (id, name, $"{name}##{id}");
+            }
+        }
+        else if (nowUtc >= _summaryAtUtc && (_nextReturn is null || nowUtc < _nextReturn.Value.ReturnTimeUtc))
+        {
+            return;
+        }
 
-        if (summary.NextReturn is not { } nextReturn)
+        var summary = SubmarineSummaryCalculator.Calculate(allData, nowUtc);
+        _snapshot = allData;
+        _summaryAtUtc = nowUtc;
+        _returnedCountText = $"帰還済み（全キャラクター）: {summary.ReturnedCount}隻";
+        _nextReturn = summary.NextReturn;
+    }
+
+    private void DrawSummary(DateTime nowUtc)
+    {
+        ImGui.Text(_returnedCountText);
+
+        if (_nextReturn is not { } nextReturn)
         {
             ImGui.Text("次の帰還: なし");
             return;
@@ -96,8 +125,9 @@ public sealed class SubmarineTab : ITabComponent
             ImGui.TableSetupColumn("帰還時刻 (Local)");
             ImGui.TableHeadersRow();
 
-            foreach (var sub in submarines)
+            for (var i = 0; i < submarines.Count; i++)
             {
+                var sub = submarines[i];
                 ImGui.TableNextRow();
                 ImGui.TableSetColumnIndex(0);
                 ImGui.Text(sub.Name);
@@ -135,16 +165,15 @@ public sealed class SubmarineTab : ITabComponent
                 if (hasReturnTime)
                 {
                     var localTime = sub.ReturnTime.ToLocalTime();
-                    var timeStr = localTime.ToString("MM/dd HH:mm");
                     var remaining = sub.ReturnTime - now;
 
                     if (remaining.TotalSeconds > 0)
                     {
-                        ImGui.Text($"{timeStr} (あと {FormatTimeSpan(remaining)})");
+                        ImGui.Text($"{localTime:MM/dd HH:mm} (あと {FormatTimeSpan(remaining)})");
                     }
                     else
                     {
-                        ImGui.Text(timeStr);
+                        ImGui.Text($"{localTime:MM/dd HH:mm}");
                     }
                 }
                 else
