@@ -13,13 +13,16 @@ var names = new Dictionary<uint, string>
     [65] = "Ｐｏｔｉｏｎ",
     [28] = "エーテル・ハイポーション",
     [31] = "ÜΣ𐐀",
-    [3] = "氷水"
+    [3] = "氷水",
+    [160] = "絵画:景色【絶】 2",
+    [170] = "水 ２：雪",
+    [180] = "A:水A"
 };
 var search = new ShopItemNameSearch(names);
 string?[] queries =
 [
     null, "", "　\t ", "　水\t", "の", "水の水", "水水", "氷水", "カララント", "カラ\0ラント", "\0",
-    "potion", "水pOtIoN", "ｐＯＴＩＯＮ", "üσ𐐨", "\ud801", "\udc00", "エーテル", "・", "なし"
+    "potion", "水pOtIoN", "ｐＯＴＩＯＮ", "üσ𐐨", "\ud801", "\udc00", "エーテル", "・", "なし", "a:水a", "景色【絶】 2水"
 ];
 var comparisons = 0;
 foreach (var query in queries.Concat(names.Values.SelectMany(Substrings)).Distinct())

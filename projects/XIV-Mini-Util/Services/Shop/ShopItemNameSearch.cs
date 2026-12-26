@@ -64,7 +64,9 @@ internal sealed class ShopItemNameSearch
         for (var i = 0; i < _ids.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var hit = _joinedNames.IndexOf(query, _starts[i], StringComparison.Ordinal);
+            var hit = query.Length == 1
+                ? _joinedNames.IndexOf(query[0], _starts[i])
+                : _joinedNames.IndexOf(query, _starts[i], StringComparison.Ordinal);
             cancellationToken.ThrowIfCancellationRequested();
             if (hit < 0)
                 yield break;
@@ -84,10 +86,11 @@ internal sealed class ShopItemNameSearch
 
     private static bool CanUseOrdinal(string query)
     {
-        // Only uncased kana and CJK ideographs. Excluding NUL also prevents matches across names.
+        // Accept only uncased characters. NUL must use the per-name path to avoid crossing item boundaries.
         foreach (var ch in query)
         {
-            if (ch is not (>= '\u3041' and <= '\u30ff' or >= '\u3400' and <= '\u4dbf' or >= '\u4e00' and <= '\u9fff'))
+            if (ch is not (>= '\u3041' and <= '\u30ff' or >= '\u3400' and <= '\u4dbf' or >= '\u4e00' and <= '\u9fff')
+                && !char.IsPunctuation(ch) && !char.IsDigit(ch) && !char.IsWhiteSpace(ch))
                 return false;
         }
         return true;
