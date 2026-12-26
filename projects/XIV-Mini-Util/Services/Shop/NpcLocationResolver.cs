@@ -58,8 +58,8 @@ internal sealed class NpcLocationResolver
             var basePath = $"bg/{bg[..(levelIndex + 7)]}";
             var placements = new List<(uint NpcId, Vector3 Position)>();
             var ranges = new List<MapRange>();
+            // bg.lgb には対象の NPC とマップ範囲がない。パッチ後は tools/ShopBgCheck で再確認する。
             ReadPlacementFile($"{basePath}planevent.lgb", placements, ranges, cancellationToken);
-            ReadPlacementFile($"{basePath}bg.lgb", placements, ranges, cancellationToken);
             if (maps.Count > 1)
                 ReadPlacementFile($"{basePath}planmap.lgb", placements, ranges, cancellationToken);
 
