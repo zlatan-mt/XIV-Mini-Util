@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <StorageSource Condition="'$(StorageSource)' == ''">../../projects/XIV-Mini-Util/Services/Submarine/SubmarineDataStorage.cs</StorageSource>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(StorageSource)" Link="SubmarineDataStorage.cs" />
+    <Compile Include="../../projects/XIV-Mini-Util/Models/Submarine/SubmarineData.cs" Link="SubmarineData.cs" />
+  </ItemGroup>
+</Project>

@@ -1,5 +1,6 @@
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using System.Buffers;
 using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text;
@@ -16,10 +17,11 @@ public sealed class SubmarineDataStorage : IDisposable
     private readonly IPluginLog _pluginLog;
     private readonly object _lock = new();
     private readonly Mutex _fileMutex;
-    private readonly Func<string, string> _readFile;
+    private readonly Func<string, string>? _readFile;
     private readonly Action<string, string> _replaceFile;
     private readonly long _shutdownRetryMilliseconds;
 
+    private (byte[] Bytes, Dictionary<ulong, CharacterSubmarines> Characters)? _lastRead;
     private IReadOnlyDictionary<ulong, CharacterSubmarines> _cache =
         new ReadOnlyDictionary<ulong, CharacterSubmarines>(new Dictionary<ulong, CharacterSubmarines>());
     private readonly Dictionary<ulong, DirtyCharacter> _dirty = new();
@@ -44,7 +46,7 @@ public sealed class SubmarineDataStorage : IDisposable
         _tempStoragePath = $"{_storagePath}.{Guid.NewGuid():N}.tmp";
         _pluginLog = pluginLog;
         _shutdownRetryMilliseconds = shutdownRetryMilliseconds;
-        _readFile = readFile ?? File.ReadAllText;
+        _readFile = readFile;
         _replaceFile = replaceFile ?? ((source, destination) => File.Move(source, destination, true));
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_storagePath.ToLowerInvariant())));
         _fileMutex = new Mutex(false, $"Local\\XivMiniUtil.SubmarineStorage.{hash}");
@@ -231,7 +233,28 @@ public sealed class SubmarineDataStorage : IDisposable
     {
         try
         {
-            var result = JsonSerializer.Deserialize<Dictionary<ulong, CharacterSubmarines>>(_readFile(_storagePath))
+            byte[]? bytes = null;
+            string json;
+            if (_readFile != null)
+                json = _readFile(_storagePath);
+            else
+            {
+                using var file = new FileStream(_storagePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+                bytes = ReadSnapshot(file, _lastRead?.Bytes);
+                if (_lastRead is { } last && ReferenceEquals(bytes, last.Bytes))
+                    return new(last.Characters);
+
+                // Our files start with '{' in UTF-8. Preserve BOM detection for other encodings.
+                if (bytes is [(byte)'{', ..])
+                    json = Encoding.UTF8.GetString(bytes);
+                else
+                {
+                    using var reader = new StreamReader(bytes == null ? file : new MemoryStream(bytes));
+                    json = reader.ReadToEnd();
+                }
+            }
+
+            var result = JsonSerializer.Deserialize<Dictionary<ulong, CharacterSubmarines>>(json)
                 ?? throw new JsonException("Missing character dictionary.");
             foreach (var (id, character) in result)
             {
@@ -243,21 +266,53 @@ public sealed class SubmarineDataStorage : IDisposable
                         ? sub with { Status = SubmarineStatus.Unknown } : sub).ToArray()),
                 };
             }
+            // Synchronization mutates its dictionary when merging pending and local changes.
+            _lastRead = bytes == null ? null : (bytes, new(result));
             return result;
         }
         catch (FileNotFoundException)
         {
+            _lastRead = null;
             return new();
         }
         catch (DirectoryNotFoundException)
         {
+            _lastRead = null;
             return new();
         }
         catch (JsonException)
         {
+            _lastRead = null;
             Quarantine(_storagePath);
             _pluginLog.Warning("Quarantined corrupt submarine data.");
             return new();
+        }
+    }
+
+    private static byte[]? ReadSnapshot(FileStream file, byte[]? previous)
+    {
+        const int maxSnapshotBytes = 1024 * 1024;
+        if (!file.CanSeek) return null;
+        var length = file.Length;
+        if (length > maxSnapshotBytes) return null;
+
+        // Request one extra byte to prove EOF. Fall back to the normal reader if the size changed.
+        var request = (int)length + 1;
+        var buffer = ArrayPool<byte>.Shared.Rent(request);
+        try
+        {
+            var count = file.ReadAtLeast(buffer.AsSpan(0, request), request, throwOnEndOfStream: false);
+            if (count != length)
+            {
+                file.Position = 0;
+                return null;
+            }
+            var contents = buffer.AsSpan(0, count);
+            return previous != null && contents.SequenceEqual(previous) ? previous : contents.ToArray();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
     }
 
