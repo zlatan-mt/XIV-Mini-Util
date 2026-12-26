@@ -15,7 +15,7 @@ public sealed class SearchTab : ITabComponent
     private readonly ShopDataCache _shopDataCache;
     private readonly ShopSearchService _shopSearchService;
     private string _searchQuery = string.Empty;
-    private IReadOnlyList<(uint Id, string Name)> _searchResults = Array.Empty<(uint, string)>();
+    private IReadOnlyList<(uint Id, string Label)> _searchResults = Array.Empty<(uint, string)>();
     private bool _isSearching;
     private string? _searchStatusMessage;
     private CancellationTokenSource? _searchCts;
@@ -60,7 +60,7 @@ public sealed class SearchTab : ITabComponent
             _ = ExecuteSearchAsync(_searchQuery);
         }
 
-        IReadOnlyList<(uint Id, string Name)> results;
+        IReadOnlyList<(uint Id, string Label)> results;
         bool isSearching;
         string? statusMessage;
         lock (_searchLock)
@@ -84,9 +84,10 @@ public sealed class SearchTab : ITabComponent
         if (!isSearching && results.Count > 0)
         {
             ImGui.Text($"検索結果: {results.Count}件");
-            foreach (var (id, name) in results)
+            for (var i = 0; i < results.Count; i++)
             {
-                if (ImGui.Selectable($"{name}##{id}"))
+                var (id, label) = results[i];
+                if (ImGui.Selectable(label))
                 {
                     _shopSearchService.Search(id);
                 }
@@ -127,15 +128,16 @@ public sealed class SearchTab : ITabComponent
         var token = source.Token;
         try
         {
-            var results = await Task.Run(
-                () => _shopDataCache.SearchItemsByName(query, 50, token).ToList(), token).ConfigureAwait(false);
+            var results = await Task.Run(() => _shopDataCache.SearchItemsByName(query, 50, token)
+                .Select(static item => (item.Id, Label: $"{item.Name}##{item.Id}"))
+                .ToArray(), token).ConfigureAwait(false);
 
             lock (_searchLock)
             {
                 if (ReferenceEquals(_searchCts, source))
                 {
                     _searchResults = results;
-                    _searchStatusMessage = results.Count == 0 ? "該当するアイテムがありません（0件）" : null;
+                    _searchStatusMessage = results.Length == 0 ? "該当するアイテムがありません（0件）" : null;
                 }
             }
         }
