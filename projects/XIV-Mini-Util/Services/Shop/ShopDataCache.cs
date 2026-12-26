@@ -154,20 +154,11 @@ public sealed class ShopDataCache : IDisposable
         string query, int limit = 50, CancellationToken cancellationToken = default)
     {
         var snapshot = _snapshot;
-        if (snapshot == null || limit <= 0 || string.IsNullOrWhiteSpace(query))
+        if (snapshot == null)
             yield break;
 
-        var trimmedQuery = query.Trim();
-        foreach (var (id, name) in snapshot.Names)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!name.Contains(trimmedQuery, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            yield return (id, name);
-            if (--limit == 0)
-                yield break;
-        }
+        foreach (var item in snapshot.NameSearch.Search(query, limit, cancellationToken))
+            yield return item;
     }
 
     private Task StartBuildAsync(bool rebuild, string reason)
@@ -618,5 +609,8 @@ public sealed class ShopDataCache : IDisposable
         Dictionary<uint, List<ShopLocationInfo>> Locations,
         Dictionary<uint, string> Names,
         Dictionary<uint, string> TerritoryNames,
-        IReadOnlyList<ShopTerritoryGroup> TerritoryGroups);
+        IReadOnlyList<ShopTerritoryGroup> TerritoryGroups)
+    {
+        public ShopItemNameSearch NameSearch { get; } = new(Names);
+    }
 }
