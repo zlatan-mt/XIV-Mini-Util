@@ -75,6 +75,25 @@ try
     using (var injected = Open(read: _ => ++reads == 2 ? throw new IOException() : original))
         Check(!sync(injected, false) && sync(injected, false) && reads == 3, "injected read failure and retry");
 
+    // A file just over the snapshot limit must still be read in full, even after a cache hit.
+    File.WriteAllText(path, original);
+    using (var storage = Open())
+    {
+        foreach (var size in new[] { 1_048_576, 1_048_577 })
+        {
+            var padded = original.PadLeft(size);
+            File.WriteAllText(path, padded);
+            Check(sync(storage, false) && storage.Get(id)?.CharacterName == "Fixture 001", "padded file");
+            File.WriteAllText(path, padded.Replace("Fixture 001", "Fixture 003"));
+            Check(sync(storage, false) && storage.Get(id)?.CharacterName == "Fixture 003", "change at end");
+            Check(sync(storage, false) && storage.Get(id)?.CharacterName == "Fixture 003", "unchanged file");
+        }
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Check(!sync(storage, false) && storage.Get(id)?.CharacterName == "Fixture 003", "file locked");
+        File.WriteAllText(path, original, Encoding.UTF8);
+        Check(sync(storage, false) && storage.Get(id)?.CharacterName == "Fixture 001", "retry with UTF-8 BOM");
+    }
+
     Console.WriteLine("Storage checks passed.");
 
     if (args.Contains("--bench"))
